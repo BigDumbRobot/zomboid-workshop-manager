@@ -1,0 +1,665 @@
+// The GIF Maker window: build a scene from the game's characters, clothes, animations and items
+// (plus your own pictures and models), preview it live and export a looping GIF.
+
+import AppKit
+import Combine
+import SceneKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor
+final class GifMaker: ObservableObject {
+  @Published var assets: GameAssets?
+  @Published var loadError: String?
+  @Published var actors: [Actor] = []
+  @Published var props: [Prop] = []
+  @Published var settings = StageSettings()
+  @Published var selection: UUID?
+  @Published var playing = true
+  @Published var size = 256
+  @Published var fps = 15
+  @Published var autoLength = true
+  @Published var seconds = 2.0
+  @Published var limitSize = true
+  @Published var status: String?
+  @Published var busy = false
+  let stage = GifStage()
+  private var bag: Set<AnyCancellable> = []
+
+  init() {
+    Publishers.CombineLatest3($actors, $props, $settings)
+      .receive(on: RunLoop.main)
+      .sink { [weak self] a, p, s in self?.stage.apply(actors: a, props: p, settings: s) }
+      .store(in: &bag)
+    $playing.sink { [weak self] on in self?.stage.setPlaying(on) }.store(in: &bag)
+  }
+
+  func load() {
+    guard assets == nil else { return }
+    let app = AppSettings.load().gameApp
+    Task.detached {
+      let a = GameAssets.load(gameApp: app)
+      await MainActor.run {
+        if let a {
+          self.assets = a
+          self.stage.setAssets(a)
+          if self.actors.isEmpty { self.addActor(.maleZombie, randomOutfit: true) }
+        } else {
+          self.loadError = "Couldn't find Project Zomboid at \(app). Set the game's location in Settings."
+        }
+      }
+    }
+  }
+
+  var loopSeconds: Double { stage.loopLength(actors: actors) }
+  var exportSeconds: Double { autoLength ? loopSeconds : seconds }
+
+  // MARK: actors
+
+  func addActor(_ kind: ActorKind, randomOutfit: Bool = false) {
+    guard let a = assets else { return }
+    var x = Actor()
+    x.facing = settings.cameraYaw + 155
+    if !actors.isEmpty { x.x = Double.random(in: -1...1); x.z = Double.random(in: -1...1) }
+    setKind(&x, kind, a)
+    if randomOutfit, kind.human { x.clothes = outfitItems(randomOutfitName(for: x), female: kind.female, random: true) }
+    actors.append(x)
+    selection = x.id
+  }
+
+  func setKind(_ x: inout Actor, _ kind: ActorKind, _ a: GameAssets) {
+    x.kind = kind
+    x.name = kind.label
+    switch kind {
+    case .man:
+      x.skin = a.maleSkins.randomElement() ?? ""
+      x.hair = ["CrewCut", "Short", "Fresh"].first { n in a.maleHair.contains { $0.name == n } } ?? a.maleHair.first?.name ?? "Bald"
+      x.clip = clip(a, "Bob", ["Bob_Idle", "Bob_Walk"])
+    case .woman:
+      x.skin = a.femaleSkins.randomElement() ?? ""
+      x.hair = ["Bob", "Long", "Ponytail"].first { n in a.femaleHair.contains { $0.name == n } } ?? a.femaleHair.first?.name ?? "Bald"
+      x.clip = clip(a, "Bob", ["Bob_Idle", "Bob_Walk"])
+    case .maleZombie, .femaleZombie:
+      let skins = kind == .maleZombie ? a.maleZombieSkins : a.femaleZombieSkins
+      x.skin = skins.randomElement() ?? ""
+      let hair = kind == .maleZombie ? a.maleHair : a.femaleHair
+      x.hair = hair.randomElement()?.name ?? "Bald"
+      x.clip = clip(a, "Zombie", ["Zombie_Walk", "Zombie_Walk2"])
+    case .animal:
+      if let s = a.species.first { setSpecies(&x, s, a) }
+    }
+    if !kind.human { x.clothes = [] }
+    if kind.female { x.beard = "None" }
+  }
+
+  func setSpecies(_ x: inout Actor, _ s: Species, _ a: GameAssets) {
+    x.name = s.name
+    x.body = s.bodies.first ?? ""
+    x.skin = s.skins.first ?? ""
+    let clips = a.clips(for: s.name)
+    x.clip = (clips.first { $0.name.lowercased().contains("walk") } ?? clips.first { $0.name.lowercased().contains("idle") } ?? clips.first)?.id ?? ""
+  }
+
+  private func clip(_ a: GameAssets, _ group: String, _ names: [String]) -> String {
+    let c = a.clips(for: group)
+    return (names.lazy.compactMap { n in c.first { $0.name == n } }.first ?? c.first)?.id ?? ""
+  }
+
+  func outfits(female: Bool) -> [Outfit] { assets?.outfits.filter { $0.female == female } ?? [] }
+
+  func randomOutfitName(for x: Actor) -> String {
+    outfits(female: x.kind.female).filter { !$0.name.lowercased().contains("test") }.randomElement()?.name ?? ""
+  }
+
+  func outfitItems(_ name: String, female: Bool, random: Bool) -> [WornItem] {
+    guard let a = assets, let o = a.outfits.first(where: { $0.name == name && $0.female == female }) else { return [] }
+    var out: [WornItem] = []
+    for e in o.entries {
+      if random ? Double.random(in: 0..<1) > e.probability : e.probability < 0.5 { continue }
+      let guid = random ? ([e.guid] + e.alternatives).randomElement()! : e.guid
+      guard let item = a.clothingByGUID[guid] else { continue }
+      out.append(WornItem(item: item.name, texture: random ? Int.random(in: 0..<max(item.textures.count, 1)) : 0,
+                          tint: item.allowTint && random ? RGB(.init(hue: .random(in: 0...1), saturation: 0.5, brightness: 0.8, alpha: 1)) : nil))
+    }
+    return out
+  }
+
+  func duplicate(_ id: UUID) {
+    if var a = actors.first(where: { $0.id == id }) {
+      a.id = UUID(); a.x += 0.5; a.z += 0.3; a.offset += 0.17
+      actors.append(a); selection = a.id
+    } else if var p = props.first(where: { $0.id == id }) {
+      p.id = UUID(); p.x += 0.4
+      props.append(p); selection = p.id
+    }
+  }
+
+  func remove(_ id: UUID) {
+    actors.removeAll { $0.id == id }
+    props.removeAll { $0.id == id }
+    if selection == id { selection = actors.first?.id ?? props.first?.id }
+  }
+
+  func move(_ id: UUID, x: Double, z: Double) {
+    if let i = actors.firstIndex(where: { $0.id == id }) { actors[i].x = x; actors[i].z = z }
+    if let i = props.firstIndex(where: { $0.id == id }) { props[i].x = x; props[i].z = z }
+  }
+
+  // MARK: props
+
+  func addGameProp(_ name: String) {
+    var p = Prop(name: name, source: .game(name))
+    p.x = Double.random(in: -0.8...0.8); p.z = Double.random(in: -0.8...0.8)
+    props.append(p); selection = p.id
+  }
+
+  func addFiles() {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.allowedContentTypes = [.png, .jpeg, .gif, .tiff, .heic, .webP, .usdz, .threeDContent, .item]
+    panel.message = "Choose pictures (PNG, JPG, GIF…) or 3D models (.obj, .usdz, .dae, .scn, or Project Zomboid .X)"
+    guard panel.runModal() == .OK else { return }
+    for url in panel.urls {
+      let ext = url.pathExtension.lowercased()
+      let isModel = ["obj", "usdz", "usd", "usda", "usdc", "dae", "scn", "abc", "ply", "stl", "x"].contains(ext)
+      var p = Prop(name: url.deletingPathExtension().lastPathComponent, source: isModel ? .file(url) : .image(url))
+      if !isModel { p.billboard = true; p.facing = settings.cameraYaw }
+      p.x = Double.random(in: -0.8...0.8); p.z = Double.random(in: -0.8...0.8)
+      props.append(p); selection = p.id
+    }
+  }
+
+  // MARK: export
+
+  func render(to url: URL) throws -> GifStage.ExportResult {
+    try stage.exportGIF(to: url, size: size, fps: fps, seconds: exportSeconds, maxBytes: limitSize ? 1_000_000 : nil) { _ in }
+  }
+
+  func saveGIF() {
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.gif]
+    panel.nameFieldStringValue = "preview.gif"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    export { try self.render(to: url) } done: { r in "Saved \(url.lastPathComponent): " + Self.describe(r) }
+  }
+
+  func setPreview(store: Store, item: ItemState) {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("zwm-preview-\(UUID().uuidString).gif")
+    export { try self.render(to: url) } done: { r in
+      store.choosePreview(item, from: url, steamRules: true)
+      return "Set as the preview for \(item.project.page.title.isEmpty ? item.project.id : item.project.page.title): " + Self.describe(r)
+    }
+  }
+
+  private func export(_ work: @escaping () throws -> GifStage.ExportResult, done: @escaping (GifStage.ExportResult) -> String) {
+    busy = true
+    status = "Rendering…"
+    DispatchQueue.main.async {
+      defer { self.busy = false }
+      do { self.status = done(try work()) } catch { self.status = "Export failed: \(error.localizedDescription)" }
+    }
+  }
+
+  static func describe(_ r: GifStage.ExportResult) -> String {
+    let kb = Double(r.bytes) / 1024
+    return String(format: "%.0f KB, %d×%d, %d frames at %d fps", kb, r.size, r.size, r.frames, r.fps)
+      + (r.bytes > 1_000_000 ? ". Over Steam's 1 MB limit." : "")
+  }
+}
+
+// MARK: window
+
+struct GifMakerView: View {
+  @EnvironmentObject var store: Store
+  @StateObject private var maker = GifMaker()
+
+  var body: some View {
+    Group {
+      if let a = maker.assets {
+        HSplitView {
+          SceneSidebar(maker: maker, assets: a).frame(minWidth: 250, idealWidth: 270, maxWidth: 340)
+          VStack(spacing: 0) {
+            StageView(maker: maker)
+              .aspectRatio(1, contentMode: .fit)
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+              .background(Color.black.opacity(0.85))
+            ExportBar(maker: maker)
+          }
+          .frame(minWidth: 420)
+          Inspector(maker: maker, assets: a).frame(minWidth: 300, idealWidth: 330, maxWidth: 420)
+        }
+      } else if let e = maker.loadError {
+        Text(e).foregroundStyle(.secondary).padding()
+      } else {
+        ProgressView("Reading characters, clothes and animations from Project Zomboid…").padding()
+      }
+    }
+    .frame(minWidth: 1100, minHeight: 680)
+    .onAppear { maker.load() }
+  }
+}
+
+// MARK: viewport
+
+final class StageSCNView: SCNView {
+  var onPick: ((UUID?) -> Void)?
+  var onDrag: ((UUID, Double, Double) -> Void)?
+  var onZoom: ((Double) -> Void)?
+  var position: ((UUID) -> (Double, Double)?)?
+  private var dragging: UUID?
+  private var grab = (0.0, 0.0)
+
+  private func id(at p: CGPoint) -> UUID? {
+    for hit in hitTest(p, options: [.searchMode: SCNHitTestSearchMode.all.rawValue, .ignoreHiddenNodes: true]) {
+      var n: SCNNode? = hit.node
+      while let x = n {
+        if let name = x.name, let colon = name.firstIndex(of: ":"), let id = UUID(uuidString: String(name[name.index(after: colon)...])) { return id }
+        n = x.parent
+      }
+    }
+    return nil
+  }
+
+  private func groundPoint(_ p: CGPoint) -> (Double, Double)? {
+    let a = unprojectPoint(SCNVector3(p.x, p.y, 0)), b = unprojectPoint(SCNVector3(p.x, p.y, 1))
+    guard abs(a.y - b.y) > 1e-6 else { return nil }
+    let t = a.y / (a.y - b.y)
+    return (Double(a.x + (b.x - a.x) * t), Double(a.z + (b.z - a.z) * t))
+  }
+
+  override func mouseDown(with e: NSEvent) {
+    let p = convert(e.locationInWindow, from: nil)
+    dragging = id(at: p)
+    onPick?(dragging)
+    if let d = dragging, let g = groundPoint(p), let at = position?(d) { grab = (g.0 - at.0, g.1 - at.1) }
+  }
+
+  override func mouseDragged(with e: NSEvent) {
+    guard let d = dragging, let g = groundPoint(convert(e.locationInWindow, from: nil)) else { return }
+    onDrag?(d, g.0 - grab.0, g.1 - grab.1)
+  }
+
+  override func mouseUp(with e: NSEvent) { dragging = nil }
+  override func scrollWheel(with e: NSEvent) { onZoom?(Double(e.scrollingDeltaY)) }
+}
+
+struct StageView: NSViewRepresentable {
+  @ObservedObject var maker: GifMaker
+
+  func makeNSView(context: Context) -> StageSCNView {
+    let v = StageSCNView()
+    v.scene = maker.stage.scene
+    v.pointOfView = maker.stage.camera
+    v.delegate = maker.stage
+    v.isPlaying = true
+    v.rendersContinuously = true
+    v.antialiasingMode = .multisampling4X
+    v.onPick = { id in maker.selection = id ?? maker.selection }
+    v.onDrag = { id, x, z in maker.move(id, x: x, z: z) }
+    v.onZoom = { d in maker.settings.zoom = min(8, max(0.3, maker.settings.zoom * (1 - d * 0.01))) }
+    v.position = { id in
+      if let a = maker.actors.first(where: { $0.id == id }) { return (a.x, a.z) }
+      if let p = maker.props.first(where: { $0.id == id }) { return (p.x, p.z) }
+      return nil
+    }
+    return v
+  }
+
+  func updateNSView(_ v: StageSCNView, context: Context) {}
+}
+
+// MARK: export bar
+
+struct ExportBar: View {
+  @ObservedObject var maker: GifMaker
+  @EnvironmentObject var store: Store
+
+  var target: ItemState? { store.gifTarget.flatMap { id in store.items.first { $0.id == id } } }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Button { maker.playing.toggle() } label: { Image(systemName: maker.playing ? "pause.fill" : "play.fill") }
+          .help(maker.playing ? "Pause the preview" : "Play the preview")
+        Picker("Size", selection: $maker.size) { ForEach([192, 256, 384, 512], id: \.self) { Text("\($0) px").tag($0) } }
+          .fixedSize()
+        Picker("Frame rate", selection: $maker.fps) { ForEach([8, 10, 12, 15, 20, 24, 30], id: \.self) { Text("\($0) fps").tag($0) } }
+          .fixedSize()
+        Toggle("One loop", isOn: $maker.autoLength)
+          .help("Make the GIF exactly as long as the longest animation, so it loops without a jump")
+        if !maker.autoLength {
+          Slider(value: $maker.seconds, in: 0.5...8, step: 0.1).frame(width: 100)
+          Text(String(format: "%.1f s", maker.seconds)).monospacedDigit()
+        }
+        Spacer()
+      }
+      HStack {
+        Toggle("Keep under 1 MB (Steam's limit)", isOn: $maker.limitSize)
+        Spacer()
+        if maker.busy { ProgressView().controlSize(.small) }
+        Button("Save GIF…") { maker.saveGIF() }.disabled(maker.busy)
+        if let t = target {
+          Button("Use as Preview for \(t.project.page.title.isEmpty ? t.project.id : t.project.page.title)") {
+            maker.setPreview(store: store, item: t)
+          }
+          .buttonStyle(.borderedProminent)
+          .disabled(maker.busy)
+        }
+      }
+      if let s = maker.status { Text(s).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+    }
+    .padding(10)
+  }
+}
+
+// MARK: sidebar: things in the scene + scene settings
+
+struct SceneSidebar: View {
+  @ObservedObject var maker: GifMaker
+  let assets: GameAssets
+  @State private var pickingProp = false
+
+  var body: some View {
+    VStack(spacing: 0) {
+      List(selection: $maker.selection) {
+        Section("Characters") {
+          ForEach(maker.actors) { a in
+            Label(a.name, systemImage: a.kind == .animal ? "pawprint" : (a.kind.zombie ? "figure.walk.motion" : "figure.stand")).tag(a.id)
+          }
+        }
+        Section("Props") {
+          ForEach(maker.props) { p in
+            Label(p.name, systemImage: p.isImage ? "photo" : "cube").tag(p.id)
+          }
+        }
+      }
+      .contextMenu(forSelectionType: UUID.self) { ids in
+        Button("Duplicate") { ids.forEach(maker.duplicate) }
+        Button("Delete") { ids.forEach(maker.remove) }
+      }
+      .onDeleteCommand { if let s = maker.selection { maker.remove(s) } }
+      HStack {
+        Menu {
+          ForEach(ActorKind.allCases) { k in Button(k.label) { maker.addActor(k, randomOutfit: k.zombie) } }
+        } label: { Label("Character", systemImage: "plus") }
+        Menu {
+          Button("Game Item…") { pickingProp = true }
+          Button("Picture or 3D Model File…") { maker.addFiles() }
+        } label: { Label("Prop", systemImage: "plus") }
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .padding(8)
+      .popover(isPresented: $pickingProp) {
+        SearchList(items: assets.props, prompt: "Search \(assets.props.count) game items") { maker.addGameProp($0); pickingProp = false }
+      }
+      Divider()
+      SceneSettingsForm(settings: $maker.settings)
+    }
+  }
+}
+
+struct SceneSettingsForm: View {
+  @Binding var settings: StageSettings
+
+  var body: some View {
+    Form {
+      Section("Camera") {
+        HStack {
+          Text("Angle")
+          ForEach([45.0, 135, 225, 315], id: \.self) { a in
+            Button("\(Int(a))°") { settings.cameraYaw = a }.controlSize(.small)
+          }
+        }
+        Slider(value: $settings.cameraYaw, in: 0...360) { Text("Turn") }
+        Slider(value: $settings.elevation, in: 5...89) { Text("Tilt") }
+        Slider(value: $settings.zoom, in: 0.3...8) { Text("Zoom") }
+        Slider(value: $settings.lookHeight, in: 0...2) { Text("Height") }
+      }
+      Section("Look") {
+        Picker("Ground", selection: $settings.ground) { ForEach(Ground.allCases) { Text($0.label).tag($0) } }
+        Picker("Light", selection: $settings.lighting) { ForEach(Lighting.allCases) { Text($0.label).tag($0) } }
+        Slider(value: $settings.sunAngle, in: 0...360) { Text("Sun") }
+        Toggle("Shadows", isOn: $settings.shadows)
+        Slider(value: $settings.fog, in: 0...1) { Text("Fog") }
+        HStack {
+          Toggle("Custom sky", isOn: Binding(get: { settings.background != nil },
+                                             set: { settings.background = $0 ? settings.lighting.sky : nil }))
+          if settings.background != nil {
+            ColorPicker("", selection: Binding(get: { Color(nsColor: settings.background!.ns) },
+                                               set: { settings.background = RGB(NSColor($0)) }), supportsOpacity: false)
+          }
+        }
+      }
+    }
+    .formStyle(.grouped)
+    .controlSize(.small)
+  }
+}
+
+// MARK: inspector
+
+struct Inspector: View {
+  @ObservedObject var maker: GifMaker
+  let assets: GameAssets
+
+  var body: some View {
+    if let id = maker.selection, let i = maker.actors.firstIndex(where: { $0.id == id }) {
+      ActorInspector(maker: maker, assets: assets, actor: $maker.actors[i])
+    } else if let id = maker.selection, let i = maker.props.firstIndex(where: { $0.id == id }) {
+      PropInspector(maker: maker, prop: $maker.props[i])
+    } else {
+      Text("Select a character or prop.\nDrag things in the preview to move them; scroll to zoom.")
+        .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+}
+
+struct ActorInspector: View {
+  @ObservedObject var maker: GifMaker
+  let assets: GameAssets
+  @Binding var actor: Actor
+  @State private var picking: Pick?
+
+  enum Pick: String, Identifiable { case clip, outfit, clothing, hair; var id: String { rawValue } }
+
+  var clipGroups: [String] { actor.kind.human ? assets.humanClipSets : [actor.name] }
+  var currentGroup: String { String(actor.clip.split(separator: "/").first ?? "") }
+  var hairStyles: [HairStyle] { actor.kind.female ? assets.femaleHair : assets.maleHair }
+  var skins: [String] {
+    switch actor.kind {
+    case .man: return assets.maleSkins + assets.maleZombieSkins
+    case .woman: return assets.femaleSkins + assets.femaleZombieSkins
+    case .maleZombie: return assets.maleZombieSkins + assets.maleSkins
+    case .femaleZombie: return assets.femaleZombieSkins + assets.femaleSkins
+    case .animal: return assets.species.first { $0.name == actor.name }?.skins ?? []
+    }
+  }
+
+  var body: some View {
+    Form {
+      Section {
+        TextField("Name", text: $actor.name)
+        Picker("Type", selection: Binding(get: { actor.kind }, set: { k in var a = actor; maker.setKind(&a, k, assets); actor = a })) {
+          ForEach(ActorKind.allCases) { Text($0.label).tag($0) }
+        }
+        if actor.kind == .animal {
+          Picker("Animal", selection: Binding(get: { actor.name }, set: { n in
+            if let s = assets.species.first(where: { $0.name == n }) { var a = actor; maker.setSpecies(&a, s, assets); actor = a }
+          })) { ForEach(assets.species) { Text($0.name).tag($0.name) } }
+          Picker("Body", selection: $actor.body) {
+            ForEach(assets.species.first { $0.name == actor.name }?.bodies ?? [], id: \.self) { Text(Self.short($0)).tag($0) }
+          }
+        }
+        Picker("Skin", selection: $actor.skin) { ForEach(skins, id: \.self) { Text(Self.short($0)).tag($0) } }
+      }
+
+      if actor.kind.human {
+        Section("Hair") {
+          LabeledContent("Style") { Button(actor.hair) { picking = .hair } }
+          ColorPicker("Colour", selection: Binding(get: { Color(nsColor: actor.hairColor.ns) }, set: { actor.hairColor = RGB(NSColor($0)) }),
+                      supportsOpacity: false)
+          if !actor.kind.female {
+            Picker("Beard", selection: $actor.beard) { ForEach(assets.beards) { Text($0.name).tag($0.name) } }
+          }
+        }
+        Section("Clothes") {
+          HStack {
+            Button("Outfit…") { picking = .outfit }
+            Button("Random") { actor.clothes = maker.outfitItems(maker.randomOutfitName(for: actor), female: actor.kind.female, random: true) }
+            Button("Add Item…") { picking = .clothing }
+            Spacer()
+            Button("Clear") { actor.clothes = [] }.disabled(actor.clothes.isEmpty)
+          }
+          ForEach($actor.clothes) { $w in WornRow(worn: $w, item: assets.clothing.first { $0.name == w.item }) { actor.clothes.removeAll { $0.id == w.id } } }
+        }
+      }
+
+      Section("Animation") {
+        Picker("Set", selection: Binding(get: { currentGroup }, set: { g in actor.clip = assets.clips(for: g).first?.id ?? "" })) {
+          ForEach(clipGroups, id: \.self) { g in Text(g == "Bob" ? "Player" : g).tag(g) }
+        }
+        LabeledContent("Animation") {
+          Button(String(actor.clip.split(separator: "/").last ?? "None")) { picking = .clip }
+        }
+        HStack {
+          Button { step(-1) } label: { Image(systemName: "chevron.left") }
+          Button { step(1) } label: { Image(systemName: "chevron.right") }
+          Text("\(assets.clips(for: currentGroup).count) in this set").font(.caption).foregroundStyle(.secondary)
+        }
+        Slider(value: $actor.speed, in: 0.1...3) { Text("Speed") }
+        Slider(value: $actor.offset, in: 0...3) { Text("Start at") }
+        Toggle("Stay in place", isOn: $actor.inPlace)
+      }
+
+      Section("Placement") {
+        Slider(value: $actor.x, in: -4...4) { Text("Left / right") }
+        Slider(value: $actor.z, in: -4...4) { Text("Back / front") }
+        Slider(value: $actor.facing, in: 0...360) { Text("Facing") }
+        Slider(value: $actor.scale, in: 0.25...3) { Text("Scale") }
+        HStack {
+          Button("Face Camera") { actor.facing = (maker.settings.cameraYaw + 180).truncatingRemainder(dividingBy: 360) }
+          Spacer()
+          Button("Duplicate") { maker.duplicate(actor.id) }
+          Button("Delete", role: .destructive) { maker.remove(actor.id) }
+        }
+      }
+    }
+    .formStyle(.grouped)
+    .controlSize(.small)
+    .popover(item: $picking) { p in
+      switch p {
+      case .clip:
+        SearchList(items: assets.clips(for: currentGroup).map(\.name), prompt: "Search animations") { n in
+          actor.clip = currentGroup + "/" + n; picking = nil
+        }
+      case .outfit:
+        SearchList(items: maker.outfits(female: actor.kind.female).map(\.name), prompt: "Search outfits") { n in
+          actor.clothes = maker.outfitItems(n, female: actor.kind.female, random: false); picking = nil
+        }
+      case .clothing:
+        SearchList(items: assets.clothing.map(\.name), prompt: "Search \(assets.clothing.count) clothing items") { n in
+          actor.clothes.append(WornItem(item: n)); picking = nil
+        }
+      case .hair:
+        SearchList(items: hairStyles.map(\.name), prompt: "Search hair styles") { n in actor.hair = n; picking = nil }
+      }
+    }
+  }
+
+  func step(_ d: Int) {
+    let c = assets.clips(for: currentGroup)
+    guard !c.isEmpty else { return }
+    let i = c.firstIndex { $0.id == actor.clip } ?? 0
+    actor.clip = c[(i + d + c.count) % c.count].id
+  }
+
+  static func short(_ path: String) -> String {
+    URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+  }
+}
+
+struct WornRow: View {
+  @Binding var worn: WornItem
+  let item: ClothingItem?
+  let remove: () -> Void
+
+  var body: some View {
+    HStack {
+      Text(worn.item).lineLimit(1).truncationMode(.middle)
+      Spacer()
+      if let item, item.textures.count > 1 {
+        Picker("", selection: $worn.texture) {
+          ForEach(item.textures.indices, id: \.self) { i in Text(ActorInspector.short(item.textures[i].replacingOccurrences(of: "\\", with: "/"))).tag(i) }
+        }
+        .labelsHidden().frame(maxWidth: 110)
+      }
+      Toggle("", isOn: Binding(get: { worn.tint != nil }, set: { worn.tint = $0 ? RGB(0.8, 0.2, 0.2) : nil }))
+        .labelsHidden().help("Tint this item")
+      if worn.tint != nil {
+        ColorPicker("", selection: Binding(get: { Color(nsColor: worn.tint!.ns) }, set: { worn.tint = RGB(NSColor($0)) }), supportsOpacity: false)
+          .labelsHidden()
+      }
+      Button(action: remove) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless).foregroundStyle(.secondary)
+    }
+  }
+}
+
+struct PropInspector: View {
+  @ObservedObject var maker: GifMaker
+  @Binding var prop: Prop
+
+  var body: some View {
+    Form {
+      Section { TextField("Name", text: $prop.name) }
+      Section("Placement") {
+        Slider(value: $prop.x, in: -4...4) { Text("Left / right") }
+        Slider(value: $prop.z, in: -4...4) { Text("Back / front") }
+        Slider(value: $prop.y, in: -1...3) { Text("Height") }
+        Slider(value: $prop.facing, in: 0...360) { Text("Turn") }
+        Slider(value: $prop.tilt, in: -180...180) { Text("Tilt") }
+        HStack {
+          Slider(value: Binding(get: { log10(prop.scale) }, set: { prop.scale = pow(10, $0) }), in: -2...2) { Text("Scale") }
+          Text(String(format: "%.2f×", prop.scale)).monospacedDigit().frame(width: 52, alignment: .trailing)
+        }
+        if prop.isImage {
+          Slider(value: $prop.size, in: 0.1...4) { Text("Picture size") }
+          Toggle("Always face the camera", isOn: $prop.billboard)
+        }
+        HStack {
+          Button("Lay Flat") { prop.tilt = prop.tilt == 90 ? 0 : 90 }
+          Spacer()
+          Button("Duplicate") { maker.duplicate(prop.id) }
+          Button("Delete", role: .destructive) { maker.remove(prop.id) }
+        }
+      }
+    }
+    .formStyle(.grouped)
+    .controlSize(.small)
+  }
+}
+
+/// A searchable list for picking from hundreds of names.
+struct SearchList: View {
+  let items: [String]
+  let prompt: String
+  let pick: (String) -> Void
+  @State private var query = ""
+
+  var shown: [String] {
+    let words = query.lowercased().split(separator: " ")
+    return words.isEmpty ? items : items.filter { n in let l = n.lowercased(); return words.allSatisfy { l.contains($0) } }
+  }
+
+  var body: some View {
+    VStack(spacing: 6) {
+      TextField(prompt, text: $query).textFieldStyle(.roundedBorder)
+      List(shown, id: \.self) { n in
+        Button(n) { pick(n) }.buttonStyle(.plain).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+      }
+      Text("\(shown.count) of \(items.count)").font(.caption).foregroundStyle(.secondary)
+    }
+    .padding(10)
+    .frame(width: 340, height: 460)
+  }
+}

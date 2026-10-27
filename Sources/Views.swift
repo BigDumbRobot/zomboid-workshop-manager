@@ -5,6 +5,7 @@ import WebKit
 
 struct ContentView: View {
   @EnvironmentObject var store: Store
+  @Environment(\.openWindow) private var openWindow
   @State private var confirmPullAll = false
 
   var body: some View {
@@ -47,10 +48,19 @@ struct ContentView: View {
         }
       }
       ToolbarItem {
+        Button { openWindow(id: "gif-maker") } label: { Label("GIF Maker", systemImage: "film.stack") }
+          .help("Make an animated preview from Project Zomboid's characters, clothes and animations")
+      }
+      ToolbarItem {
         Button { Task { await store.refreshSteam() } } label: { Label("Check Steam", systemImage: "arrow.clockwise") }
           .disabled(store.refreshing)
           .help("Check every project against Steam now")
       }
+    }
+    .onOpenURL { url in
+      // zomboid-workshop-manager://item/<workshop id>  or  zomboid-workshop-manager://gif-maker
+      if url.host == "item", let wid = url.pathComponents.dropFirst().first { store.select(workshopID: wid) }
+      if url.host == "gif-maker" { openWindow(id: "gif-maker") }
     }
     .overlay(alignment: .top) {
       if let e = store.globalError {
@@ -136,6 +146,7 @@ struct Banner: View {
 
 struct ProjectDetail: View {
   @EnvironmentObject var store: Store
+  @Environment(\.openWindow) private var openWindow
   @ObservedObject var item: ItemState
   @State private var draft = PageText(title: "", description: "", tags: [], visibility: .public)
   @State private var changeNote = ""
@@ -306,6 +317,8 @@ struct ProjectDetail: View {
         }
         HStack {
           Button("Choose Preview Image…") { pickPreview() }
+          Button("Make Preview GIF…") { store.gifTarget = item.id; openWindow(id: "gif-maker") }
+            .help("Build an animated preview from Project Zomboid's characters, clothes and animations")
           if countIDBlocks(project.page.description) > 0 {
             Button("Clean Description") { store.cleanDescription(item) }
               .help("Remove the Workshop ID / Mod ID lines that were copied into workshop.txt")

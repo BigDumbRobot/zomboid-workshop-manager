@@ -1,0 +1,565 @@
+// The GIF maker's scene: characters, props and pictures, lit and drawn with SceneKit,
+// and exported as a looping GIF that fits Steam's preview limit.
+
+import AppKit
+import ImageIO
+import SceneKit
+import simd
+import UniformTypeIdentifiers
+
+// MARK: scene description
+
+struct RGB: Hashable, Codable {
+  var r: Double, g: Double, b: Double
+  var ns: NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: 1) }
+  init(_ r: Double, _ g: Double, _ b: Double) { self.r = r; self.g = g; self.b = b }
+  init(_ c: NSColor) {
+    let s = c.usingColorSpace(.sRGB) ?? c
+    r = Double(s.redComponent); g = Double(s.greenComponent); b = Double(s.blueComponent)
+  }
+  static let white = RGB(1, 1, 1)
+}
+
+enum ActorKind: String, CaseIterable, Identifiable {
+  case man, woman, maleZombie, femaleZombie, animal
+  var id: String { rawValue }
+  var label: String {
+    switch self {
+    case .man: return "Player (male)"
+    case .woman: return "Player (female)"
+    case .maleZombie: return "Zombie (male)"
+    case .femaleZombie: return "Zombie (female)"
+    case .animal: return "Animal"
+    }
+  }
+  var female: Bool { self == .woman || self == .femaleZombie }
+  var human: Bool { self != .animal }
+  var zombie: Bool { self == .maleZombie || self == .femaleZombie }
+}
+
+struct WornItem: Identifiable, Hashable {
+  var id = UUID()
+  var item: String          // ClothingItem.name
+  var texture = 0           // index into its texture choices
+  var tint: RGB?
+}
+
+struct Actor: Identifiable, Hashable {
+  var id = UUID()
+  var name = "Zombie"
+  var kind = ActorKind.maleZombie
+  var body = "Skinned/MaleBody.x"     // relative to models_X
+  var skin = ""                       // relative to textures
+  var hair = "Bald"
+  var hairColor = RGB(0.35, 0.25, 0.18)
+  var beard = "None"
+  var clothes: [WornItem] = []
+  var clip = ""                       // ClipRef.id
+  var speed = 1.0
+  var offset = 0.0                    // seconds into the animation
+  var inPlace = true
+  var x = 0.0, z = 0.0
+  var facing = 200.0                  // degrees
+  var scale = 1.0
+
+  /// Everything that needs the model rebuilt when it changes.
+  var lookKey: [AnyHashable] { [kind, body, skin, hair, hairColor, beard, clothes, clip] }
+}
+
+struct Prop: Identifiable, Hashable {
+  enum Source: Hashable { case image(URL), file(URL), game(String) }
+  var id = UUID()
+  var name: String
+  var source: Source
+  var x = 0.6, y = 0.0, z = 0.6
+  var facing = 0.0                    // degrees around the vertical axis
+  var tilt = 0.0                      // degrees forward
+  var scale = 1.0
+  var size = 0.8                      // pictures: height in metres
+  var billboard = false               // pictures: always face the camera
+
+  var isImage: Bool { if case .image = source { return true }; return false }
+}
+
+enum Ground: String, CaseIterable, Identifiable {
+  case grass, dirt, asphalt, concrete, wood, snow, none
+  var id: String { rawValue }
+  var label: String { rawValue.capitalized }
+  var color: RGB {
+    switch self {
+    case .grass: return RGB(0.29, 0.34, 0.20)
+    case .dirt: return RGB(0.36, 0.29, 0.21)
+    case .asphalt: return RGB(0.20, 0.20, 0.21)
+    case .concrete: return RGB(0.48, 0.47, 0.44)
+    case .wood: return RGB(0.42, 0.29, 0.17)
+    case .snow: return RGB(0.86, 0.88, 0.90)
+    case .none: return RGB(0, 0, 0)
+    }
+  }
+}
+
+enum Lighting: String, CaseIterable, Identifiable {
+  case day, golden, overcast, night, horror
+  var id: String { rawValue }
+  var label: String {
+    switch self {
+    case .day: return "Day"
+    case .golden: return "Golden hour"
+    case .overcast: return "Overcast"
+    case .night: return "Night"
+    case .horror: return "Blood moon"
+    }
+  }
+  var sun: (RGB, CGFloat) {
+    switch self {
+    case .day: return (RGB(1, 0.95, 0.86), 950)
+    case .golden: return (RGB(1, 0.72, 0.42), 1000)
+    case .overcast: return (RGB(0.85, 0.88, 0.92), 450)
+    case .night: return (RGB(0.55, 0.65, 0.95), 420)
+    case .horror: return (RGB(1, 0.25, 0.18), 800)
+    }
+  }
+  var ambient: (RGB, CGFloat) {
+    switch self {
+    case .day: return (RGB(0.62, 0.70, 0.82), 380)
+    case .golden: return (RGB(0.55, 0.50, 0.65), 330)
+    case .overcast: return (RGB(0.75, 0.78, 0.80), 650)
+    case .night: return (RGB(0.25, 0.30, 0.50), 220)
+    case .horror: return (RGB(0.35, 0.12, 0.15), 260)
+    }
+  }
+  var sky: RGB {
+    switch self {
+    case .day: return RGB(0.16, 0.17, 0.15)
+    case .golden: return RGB(0.20, 0.15, 0.12)
+    case .overcast: return RGB(0.22, 0.23, 0.24)
+    case .night: return RGB(0.04, 0.05, 0.08)
+    case .horror: return RGB(0.10, 0.02, 0.03)
+    }
+  }
+}
+
+struct StageSettings: Hashable {
+  var cameraYaw = 45.0          // degrees around the scene
+  var elevation = 30.0          // degrees above the ground
+  var zoom = 1.1                // half the visible height, in metres
+  var lookHeight = 0.85
+  var ground = Ground.grass
+  var lighting = Lighting.day
+  var sunAngle = 35.0           // degrees around the scene
+  var shadows = true
+  var fog = 0.0                 // 0…1
+  var background: RGB? = nil    // nil = from the lighting
+}
+
+// MARK: renderer
+
+final class GifStage: NSObject, SCNSceneRendererDelegate {
+  let scene = SCNScene()
+  let camera = SCNNode()
+  private let sun = SCNNode(), ambient = SCNNode(), ground = SCNNode()
+  private let actorRoot = SCNNode(), propRoot = SCNNode()
+  private var rigs: [UUID: Rig] = [:]
+  private var propNodes: [UUID: (Prop.Source, SCNNode)] = [:]
+  private let lock = NSLock()
+  private(set) var assets: GameAssets?
+  var playing = true
+  private var clockStart: TimeInterval?
+  private var pausedAt: Double = 0
+
+  override init() {
+    super.init()
+    scene.rootNode.addChildNode(actorRoot)
+    scene.rootNode.addChildNode(propRoot)
+    ground.geometry = SCNPlane(width: 60, height: 60)
+    ground.eulerAngles.x = -.pi / 2
+    ground.name = "ground"
+    scene.rootNode.addChildNode(ground)
+    sun.light = SCNLight()
+    sun.light!.type = .directional
+    sun.light!.shadowMode = .deferred
+    sun.light!.shadowSampleCount = 8
+    sun.light!.shadowRadius = 2
+    sun.light!.shadowColor = NSColor(white: 0, alpha: 0.55)
+    sun.light!.orthographicScale = 6
+    scene.rootNode.addChildNode(sun)
+    ambient.light = SCNLight()
+    ambient.light!.type = .ambient
+    scene.rootNode.addChildNode(ambient)
+    camera.camera = SCNCamera()
+    camera.camera!.usesOrthographicProjection = true
+    camera.camera!.zNear = 0.1
+    camera.camera!.zFar = 100
+    scene.rootNode.addChildNode(camera)
+  }
+
+  func setAssets(_ a: GameAssets?) { assets = a }
+
+  // MARK: apply the description
+
+  func apply(actors: [Actor], props: [Prop], settings s: StageSettings) {
+    lock.lock(); defer { lock.unlock() }
+    // lights, ground, camera
+    let (sc, si) = s.lighting.sun, (ac, ai) = s.lighting.ambient
+    sun.light!.color = sc.ns; sun.light!.intensity = si
+    sun.light!.castsShadow = s.shadows
+    ambient.light!.color = ac.ns; ambient.light!.intensity = ai
+    sun.eulerAngles = SCNVector3(-0.95, CGFloat(s.sunAngle * .pi / 180), 0)
+    scene.background.contents = (s.background ?? s.lighting.sky).ns
+    ground.isHidden = s.ground == .none
+    if ground.geometry?.firstMaterial?.value(forKey: "ground") as? String != s.ground.rawValue {
+      let m = SCNMaterial()
+      m.diffuse.contents = Self.groundTexture(s.ground)
+      m.diffuse.wrapS = .repeat; m.diffuse.wrapT = .repeat
+      m.diffuse.contentsTransform = SCNMatrix4MakeScale(30, 30, 1)
+      m.lightingModel = .lambert
+      m.setValue(s.ground.rawValue, forKey: "ground")
+      ground.geometry!.materials = [m]
+    }
+    let yaw = s.cameraYaw * .pi / 180, el = s.elevation * .pi / 180
+    let target = SIMD3<Float>(0, Float(s.lookHeight), 0)
+    let dir = SIMD3<Float>(Float(sin(yaw) * cos(el)), Float(sin(el)), Float(cos(yaw) * cos(el)))
+    camera.simdPosition = target + dir * 20
+    camera.simdLook(at: target)
+    camera.camera!.orthographicScale = s.zoom
+    let bg = (s.background ?? s.lighting.sky).ns
+    scene.fogColor = bg
+    scene.fogStartDistance = s.fog > 0 ? CGFloat(26 - 10 * s.fog) : 0
+    scene.fogEndDistance = s.fog > 0 ? CGFloat(30 - 6 * s.fog) : 0
+    scene.fogDensityExponent = 1
+
+    // actors
+    let ids = Set(actors.map(\.id))
+    for (id, r) in rigs where !ids.contains(id) { r.node.removeFromParentNode(); rigs[id] = nil }
+    for a in actors {
+      if rigs[a.id]?.actor.lookKey != a.lookKey {
+        rigs[a.id]?.node.removeFromParentNode()
+        if let assets, let r = Rig(a, assets) { rigs[a.id] = r; actorRoot.addChildNode(r.node) } else { rigs[a.id] = nil }
+      }
+      if let r = rigs[a.id] {
+        r.actor = a
+        r.node.simdTransform = Self.placement(x: a.x, y: 0, z: a.z, facing: a.facing, tilt: 0, scale: a.scale)
+      }
+    }
+
+    // props
+    let pids = Set(props.map(\.id))
+    for (id, p) in propNodes where !pids.contains(id) { p.1.removeFromParentNode(); propNodes[id] = nil }
+    for p in props {
+      if propNodes[p.id]?.0 != p.source {
+        propNodes[p.id]?.1.removeFromParentNode()
+        let n = makeProp(p)
+        n.name = "prop:\(p.id.uuidString)"
+        propNodes[p.id] = (p.source, n)
+        propRoot.addChildNode(n)
+      }
+      guard let n = propNodes[p.id]?.1 else { continue }
+      if p.isImage, let plane = n.childNodes.first, let g = plane.geometry as? SCNPlane, let aspect = n.value(forKey: "aspect") as? CGFloat {
+        g.height = CGFloat(p.size); g.width = CGFloat(p.size) * aspect
+        plane.position = SCNVector3(0, CGFloat(p.size) / 2, 0)
+        n.constraints = p.billboard ? [{ let c = SCNBillboardConstraint(); c.freeAxes = .Y; return c }()] : nil
+      }
+      n.simdTransform = Self.placement(x: p.x, y: p.y, z: p.z, facing: p.facing, tilt: p.tilt, scale: p.scale)
+    }
+  }
+
+  static func placement(x: Double, y: Double, z: Double, facing: Double, tilt: Double, scale: Double) -> simd_float4x4 {
+    var m = simd_float4x4(simd_quatf(angle: Float(facing * .pi / 180), axis: SIMD3(0, 1, 0))
+                          * simd_quatf(angle: Float(tilt * .pi / 180), axis: SIMD3(1, 0, 0)))
+    m.columns.0 *= Float(scale); m.columns.1 *= Float(scale); m.columns.2 *= Float(scale)
+    m.columns.3 = SIMD4(Float(x), Float(y), Float(z), 1)
+    return m
+  }
+
+  // MARK: time
+
+  func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
+    if clockStart == nil { clockStart = time - pausedAt }
+    if playing { pose(at: time - clockStart!) } else { clockStart = time - pausedAt }
+  }
+
+  func setPlaying(_ on: Bool, now: Double? = nil) {
+    lock.lock(); defer { lock.unlock() }
+    if !on, let start = clockStart { pausedAt = CACurrentMediaTime() - start }
+    playing = on
+    if let now { pausedAt = now; clockStart = nil }
+  }
+
+  func pose(at t: Double) {
+    lock.lock(); defer { lock.unlock() }
+    pausedAt = t
+    for r in rigs.values { r.pose(at: t) }
+  }
+
+  /// Length of the longest animation, for a seamless loop.
+  func loopLength(actors: [Actor]) -> Double {
+    lock.lock(); defer { lock.unlock() }
+    let lengths = actors.compactMap { a in rigs[a.id].map { Double($0.clip?.length ?? 0) / max(a.speed, 0.05) } }.filter { $0 > 0.05 }
+    return lengths.max() ?? 2
+  }
+
+  // MARK: props
+
+  private func makeProp(_ p: Prop) -> SCNNode {
+    let holder = SCNNode()
+    switch p.source {
+    case .image(let url):
+      let img = NSImage(contentsOf: url)
+      let aspect = img.map { $0.size.height > 0 ? $0.size.width / $0.size.height : 1 } ?? 1
+      let plane = SCNNode(geometry: SCNPlane(width: aspect, height: 1))
+      let m = SCNMaterial()
+      m.diffuse.contents = img ?? NSColor.magenta
+      m.isDoubleSided = true
+      m.lightingModel = .constant
+      m.transparencyMode = .aOne
+      plane.geometry!.materials = [m]
+      holder.addChildNode(plane)
+      holder.setValue(aspect, forKey: "aspect")
+    case .file(let url):
+      if url.pathExtension.lowercased() == "x" {
+        if let n = Self.staticModel(url, assets: assets, textureDir: url.deletingLastPathComponent()) { holder.addChildNode(n) }
+      } else if let s = try? SCNScene(url: url, options: [.convertToYUp: true]) {
+        for c in s.rootNode.childNodes { holder.addChildNode(c) }
+      }
+    case .game(let rel):
+      if let m = assets?.models[rel], let url = assets?.model("models_X/" + m.mesh),
+         let n = Self.staticModel(url, assets: assets, textureDir: nil, texture: m.texture.isEmpty ? nil : assets?.texture(m.texture)) {
+        n.simdScale = SIMD3(repeating: Float(m.scale))
+        holder.addChildNode(n)
+      }
+    }
+    return holder
+  }
+
+  /// A non-animated .X model (props, hats).
+  static func staticModel(_ url: URL, assets: GameAssets?, textureDir: URL?, texture: URL? = nil, tint: RGB? = nil) -> SCNNode? {
+    guard let root = XFile.load(url) else { return nil }
+    let node = SCNNode()
+    for mesh in MeshData.all(in: root) where !mesh.triangles.isEmpty {
+      let p = mesh.positions.map { let v = mesh.frame * SIMD4($0, 1); return SCNVector3(v.x, v.y, v.z) }
+      let n = mesh.normals.isEmpty ? mesh.smoothNormals(mesh.positions) : mesh.normals
+      let rot = simd_float3x3(SIMD3(mesh.frame.columns.0.x, mesh.frame.columns.0.y, mesh.frame.columns.0.z),
+                              SIMD3(mesh.frame.columns.1.x, mesh.frame.columns.1.y, mesh.frame.columns.1.z),
+                              SIMD3(mesh.frame.columns.2.x, mesh.frame.columns.2.y, mesh.frame.columns.2.z))
+      let g = SCNGeometry(sources: [SCNGeometrySource(vertices: p),
+                                    SCNGeometrySource(normals: n.map { SCNVector3(simd_normalize(rot * $0)) }),
+                                    Rig.uvSource(mesh)],
+                          elements: [SCNGeometryElement(indices: mesh.triangles, primitiveType: .triangles)])
+      var tex = texture
+      if tex == nil, !mesh.texture.isEmpty {
+        let local = textureDir?.appendingPathComponent(mesh.texture)
+        tex = (local.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) ? local : assets?.texture(mesh.texture)
+      }
+      if tex == nil { tex = assets?.texture(url.deletingPathExtension().lastPathComponent) }
+      g.materials = [Rig.material(tex.flatMap { NSImage(contentsOf: $0) }, tint: tint)]
+      node.addChildNode(SCNNode(geometry: g))
+    }
+    return node
+  }
+
+  static func groundTexture(_ g: Ground) -> NSImage {
+    let size = 64
+    let c = g.color
+    let img = NSImage(size: NSSize(width: size, height: size))
+    img.lockFocus()
+    var rng = SystemRandomNumberGenerator()
+    for y in 0..<size {
+      for x in 0..<size {
+        let k = 0.88 + Double.random(in: 0...0.24, using: &rng)
+        NSColor(srgbRed: c.r * k, green: c.g * k, blue: c.b * k, alpha: 1).setFill()
+        NSRect(x: x, y: y, width: 1, height: 1).fill()
+      }
+    }
+    if g == .wood {
+      NSColor(white: 0, alpha: 0.25).setFill()
+      for y in stride(from: 0, to: size, by: 16) { NSRect(x: 0, y: y, width: size, height: 1).fill() }
+    }
+    img.unlockFocus()
+    return img
+  }
+
+  // MARK: export
+
+  struct ExportResult { var bytes: Int; var size: Int; var fps: Int; var frames: Int }
+
+  /// Renders the loop and writes a GIF, shrinking frame rate then size until it fits `maxBytes`.
+  func exportGIF(to url: URL, size: Int, fps: Int, seconds: Double, maxBytes: Int?, progress: (Double) -> Void) throws -> ExportResult {
+    let renderer = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+    renderer.scene = scene
+    renderer.pointOfView = camera
+    let wasPlaying = playing
+    playing = false
+    defer { playing = wasPlaying }
+
+    var fps = fps, size = size
+    var frames: [CGImage] = []
+    var renderedAt = (fps: 0, size: 0)
+    while true {
+      let count = max(2, Int((seconds * Double(fps)).rounded()))
+      if renderedAt != (fps, size) || frames.count != count {
+        frames = []
+        for i in 0..<count {
+          pose(at: seconds * Double(i) / Double(count))
+          let img = renderer.snapshot(atTime: Double(i) / Double(fps), with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
+          if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) { frames.append(cg) }
+          progress(Double(i + 1) / Double(count))
+        }
+        renderedAt = (fps, size)
+      }
+      let data = try Self.encodeGIF(frames, delay: seconds / Double(frames.count))
+      if maxBytes == nil || data.count <= maxBytes! || (fps <= 8 && size <= 192) {
+        try data.write(to: url, options: .atomic)
+        return ExportResult(bytes: data.count, size: size, fps: fps, frames: frames.count)
+      }
+      if fps > 10 { fps = max(8, fps * 3 / 4) } else { size = max(192, size * 4 / 5); fps = max(8, fps) }
+    }
+  }
+
+  static func encodeGIF(_ frames: [CGImage], delay: Double) throws -> Data {
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, frames.count, nil) else {
+      throw NSError(domain: "GIF", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create the GIF."])
+    }
+    CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+    for f in frames {
+      CGImageDestinationAddImage(dest, f, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay,
+                                                                         kCGImagePropertyGIFUnclampedDelayTime: delay]] as CFDictionary)
+    }
+    guard CGImageDestinationFinalize(dest) else {
+      throw NSError(domain: "GIF", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not write the GIF."])
+    }
+    return data as Data
+  }
+
+  func snapshot(size: Int) -> NSImage {
+    let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+    r.scene = scene; r.pointOfView = camera
+    return r.snapshot(atTime: 0, with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
+  }
+}
+
+// MARK: a posed character
+
+final class Rig {
+  var actor: Actor
+  let node = SCNNode()
+  let skeleton: Skeleton
+  let clip: AnimClip?
+  private var parts: [(mesh: MeshData, uv: SCNGeometrySource, element: SCNGeometryElement, materials: [SCNMaterial], node: SCNNode)] = []
+  private var attached: [(bone: String, node: SCNNode)] = []
+
+  init?(_ a: Actor, _ assets: GameAssets) {
+    actor = a
+    let bodyPath = a.kind.human ? (a.kind.female ? "Skinned/FemaleBody.x" : "Skinned/MaleBody.x") : a.body
+    guard let bodyURL = assets.model("models_X/" + bodyPath), let bodyRoot = XFile.load(bodyURL) else { return nil }
+    skeleton = Skeleton(bodyRoot)
+    let clipURL = assets.clips.values.lazy.flatMap { $0 }.first { $0.id == a.clip }?.url
+    clip = clipURL.flatMap { XFile.load($0) }.map { AnimClip($0) }
+    node.name = "actor:\(a.id.uuidString)"
+
+    // body, with painted-on clothes
+    var skin = assets.texture(a.skin).flatMap { NSImage(contentsOf: $0) }
+    let female = a.kind.female
+    let items = a.clothes.compactMap { w in assets.clothing.first { $0.name == w.item }.map { (w, $0) } }
+    if a.kind.human {
+      let overlays = items.filter { $0.1.textureOnly }.sorted { $0.1.layer < $1.1.layer }.compactMap { (w, item) -> (NSImage, RGB?)? in
+        let t = item.textures.isEmpty ? nil : item.textures[min(w.texture, item.textures.count - 1)]
+        return t.flatMap { assets.texture($0) }.flatMap { NSImage(contentsOf: $0) }.map { ($0, w.tint) }
+      }
+      if let base = skin, !overlays.isEmpty { skin = Self.composite(base, overlays) }
+    }
+    for mesh in MeshData.all(in: bodyRoot) where !mesh.triangles.isEmpty {
+      add(mesh, Self.material(skin))
+    }
+    guard a.kind.human else { return }
+
+    // hair and beard (grey textures tinted to the chosen colour)
+    let styles = female ? assets.femaleHair : assets.maleHair
+    if let h = styles.first(where: { $0.name == a.hair }), let u = assets.model(h.model), let r = XFile.load(u) {
+      let tex = assets.texture(h.texture).flatMap { NSImage(contentsOf: $0) }
+      for m in MeshData.all(in: r) where !m.triangles.isEmpty { add(m, Self.material(tex, tint: a.hairColor)) }
+    }
+    if !female, let b = assets.beards.first(where: { $0.name == a.beard }), let u = assets.model(b.model), let r = XFile.load(u) {
+      let tex = assets.texture(b.texture.isEmpty ? "F_Hair_White" : b.texture).flatMap { NSImage(contentsOf: $0) }
+      for m in MeshData.all(in: r) where !m.triangles.isEmpty { add(m, Self.material(tex, tint: a.hairColor)) }
+    }
+
+    // clothes that are their own models
+    for (w, item) in items where !item.textureOnly {
+      let path = female ? (item.femaleModel.isEmpty ? item.maleModel : item.femaleModel) : (item.maleModel.isEmpty ? item.femaleModel : item.maleModel)
+      guard let u = assets.model(path) else { continue }
+      let texPath = item.textures.isEmpty ? nil : item.textures[min(w.texture, item.textures.count - 1)]
+      let tex = texPath.flatMap { assets.texture($0) }
+      if !item.attachBone.isEmpty {
+        if let n = GifStage.staticModel(u, assets: assets, textureDir: nil, texture: tex, tint: w.tint) {
+          node.addChildNode(n); attached.append((item.attachBone, n))
+        }
+      } else if let r = XFile.load(u) {
+        let img = tex.flatMap { NSImage(contentsOf: $0) }
+        for m in MeshData.all(in: r) where !m.triangles.isEmpty { add(m, Self.material(img, tint: w.tint)) }
+      }
+    }
+    pose(at: 0)
+  }
+
+  private func add(_ mesh: MeshData, _ material: SCNMaterial) {
+    let n = SCNNode()
+    node.addChildNode(n)
+    parts.append((mesh, Self.uvSource(mesh), SCNGeometryElement(indices: mesh.triangles, primitiveType: .triangles), [material], n))
+  }
+
+  func pose(at t: Double) {
+    let time = Float((t * actor.speed + actor.offset))
+    let g = clip.map { $0.pose(skeleton, at: time, inPlace: actor.inPlace) }
+      ?? Dictionary(uniqueKeysWithValues: zip(skeleton.bones.map(\.name), skeleton.bindPose()))
+    for p in parts {
+      let (pos, nrm) = p.mesh.skinned(g)
+      let geo = SCNGeometry(sources: [SCNGeometrySource(vertices: pos.map { SCNVector3($0) }),
+                                      SCNGeometrySource(normals: nrm.map { SCNVector3($0) }), p.uv],
+                            elements: [p.element])
+      geo.materials = p.materials
+      p.node.geometry = geo
+    }
+    for a in attached { if let m = g[a.bone] { a.node.simdTransform = m } }
+  }
+
+  static func uvSource(_ m: MeshData) -> SCNGeometrySource {
+    SCNGeometrySource(textureCoordinates: m.uvs.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) })
+  }
+
+  static func material(_ image: NSImage?, tint: RGB? = nil) -> SCNMaterial {
+    let m = SCNMaterial()
+    m.diffuse.contents = image ?? NSColor(white: 0.7, alpha: 1)
+    if let tint { m.multiply.contents = tint.ns }
+    m.lightingModel = .lambert
+    m.isDoubleSided = true
+    // see-through parts of hair and clothing textures are cut out
+    m.shaderModifiers = [.surface: "if (_surface.diffuse.a < 0.35) discard_fragment();"]
+    return m
+  }
+
+  /// The skin with painted-on clothing layered over it, each optionally tinted.
+  static func composite(_ base: NSImage, _ layers: [(NSImage, RGB?)]) -> NSImage {
+    let size = base.size.width > 0 ? base.size : NSSize(width: 256, height: 256)
+    let out = NSImage(size: size)
+    out.lockFocus()
+    let rect = NSRect(origin: .zero, size: size)
+    base.draw(in: rect)
+    for (img, tint) in layers {
+      if let tint {
+        let tinted = NSImage(size: size)
+        tinted.lockFocus()
+        img.draw(in: rect)
+        tint.ns.set()
+        rect.fill(using: .multiply)
+        img.draw(in: rect, from: .zero, operation: .destinationIn, fraction: 1)
+        tinted.unlockFocus()
+        tinted.draw(in: rect)
+      } else {
+        img.draw(in: rect)
+      }
+    }
+    out.unlockFocus()
+    return out
+  }
+}

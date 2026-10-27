@@ -39,12 +39,11 @@ struct ZomboidWorkshopManagerApp: App {
         .environmentObject(store)
         .frame(minWidth: 1000, minHeight: 620)
         .onAppear { delegate.store = store }
-        .onOpenURL { url in
-          // zomboid-workshop-manager://item/<workshop id>
-          if url.host == "item", let wid = url.pathComponents.dropFirst().first { store.select(workshopID: wid) }
-        }
     }
     .handlesExternalEvents(matching: ["*"])
+    Window("GIF Maker", id: "gif-maker") {
+      GifMakerView().environmentObject(store)
+    }
     Settings { SettingsView().environmentObject(store) }
     MenuBarExtra {
       MenuBarContent().environmentObject(store)

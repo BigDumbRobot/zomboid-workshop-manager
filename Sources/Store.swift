@@ -54,6 +54,8 @@ final class ItemState: ObservableObject, Identifiable {
 @MainActor
 final class Store: ObservableObject {
   @Published var items: [ItemState] = []
+  /// The mod the GIF Maker sets the preview for.
+  @Published var gifTarget: String?
   @Published var selection: String?
   @Published var lastRefresh: Date?
   @Published var refreshing = false
