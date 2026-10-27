@@ -61,7 +61,7 @@ final class GifMaker: ObservableObject {
   func addActor(_ kind: ActorKind, randomOutfit: Bool = false) {
     guard let a = assets else { return }
     var x = Actor()
-    x.facing = settings.cameraYaw + 155
+    x.facing = settings.effectiveYaw + 155
     if !actors.isEmpty { x.x = Double.random(in: -1...1); x.z = Double.random(in: -1...1) }
     setKind(&x, kind, a)
     if randomOutfit, kind.human { x.clothes = outfitItems(randomOutfitName(for: x), female: kind.female, random: true) }
@@ -200,7 +200,7 @@ final class GifMaker: ObservableObject {
       let ext = url.pathExtension.lowercased()
       let isModel = ["obj", "usdz", "usd", "usda", "usdc", "dae", "scn", "abc", "ply", "stl", "x"].contains(ext)
       var p = Prop(name: url.deletingPathExtension().lastPathComponent, source: isModel ? .file(url) : .image(url))
-      if !isModel { p.billboard = true; p.facing = settings.cameraYaw; p.castsShadow = false }
+      if !isModel { p.billboard = true; p.facing = settings.effectiveYaw; p.castsShadow = false }
       p.x = Double.random(in: -0.8...0.8); p.z = Double.random(in: -0.8...0.8)
       props.append(p); order.insert(p.id, at: 0); selection = p.id
     }
@@ -416,7 +416,8 @@ struct SceneSidebar: View {
             }
           }
           .onMove(perform: maker.moveLayers)
-          Label(maker.settings.photo != nil ? "Background: photo" : "Background: \(maker.settings.ground.label.lowercased())",
+          Label(maker.settings.setting.map { "Background: \($0.label.lowercased())" }
+                ?? (maker.settings.photo != nil ? "Background: photo" : "Background: \(maker.settings.ground.label.lowercased())"),
                 systemImage: "photo.on.rectangle")
             .foregroundStyle(.secondary)
             .selectionDisabled()
@@ -467,26 +468,48 @@ struct SceneSettingsForm: View {
   var body: some View {
     Form {
       Section("Camera") {
-        HStack {
-          Text("Angle")
-          ForEach([45.0, 135, 225, 315], id: \.self) { a in
-            Button("\(Int(a))°") { settings.cameraYaw = a }.controlSize(.small)
+        Group {
+          HStack {
+            Text("Angle")
+            ForEach([45.0, 135, 225, 315], id: \.self) { a in
+              Button("\(Int(a))°") { settings.cameraYaw = a }.controlSize(.small)
+            }
           }
+          Slider(value: $settings.cameraYaw, in: 0...360) { Text("Turn") }
+          Slider(value: $settings.elevation, in: 5...89) { Text("Tilt") }
         }
-        Slider(value: $settings.cameraYaw, in: 0...360) { Text("Turn") }
-        Slider(value: $settings.elevation, in: 5...89) { Text("Tilt") }
+        .disabled(settings.setting != nil)
+        if settings.setting != nil {
+          Text("Settings use the game's own camera angle, so Turn and Tilt are fixed.").font(.caption).foregroundStyle(.secondary)
+        }
         Slider(value: $settings.zoom, in: 0.3...8) { Text("Zoom") }
         Slider(value: $settings.lookHeight, in: 0...2) { Text("Height") }
       }
       Section("Background") {
-        Picker("Show", selection: Binding(get: { settings.photo != nil }, set: { on in
-          if on { maker.choosePhoto() } else { settings.photo = nil }
+        Picker("Show", selection: Binding(get: { settings.setting != nil ? 2 : (settings.photo != nil ? 1 : 0) }, set: { mode in
+          switch mode {
+          case 1: settings.setting = nil; maker.choosePhoto()
+          case 2: settings.photo = nil; settings.setting = settings.setting ?? .suburb
+          default: settings.photo = nil; settings.setting = nil
+          }
         })) {
-          Text("Ground").tag(false)
-          Text("Photo").tag(true)
+          Text("Ground").tag(0)
+          Text("Photo").tag(1)
+          Text("Setting").tag(2)
         }
         .pickerStyle(.segmented)
-        if let photo = settings.photo {
+        if let setting = settings.setting {
+          Picker("Setting", selection: Binding(get: { setting }, set: { settings.setting = $0 })) {
+            ForEach(Setting.allCases) { Text($0.label).tag($0) }
+          }
+          HStack {
+            Text("Built from Project Zomboid's tiles").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button("Shuffle") { settings.settingSeed = Int.random(in: 1...999_999) }
+              .help("Lay the setting out again: different buildings, trees and street furniture")
+          }
+          Toggle("Shadows on the setting", isOn: $settings.photoShadows)
+        } else if let photo = settings.photo {
           LabeledContent("Photo") {
             Button(photo.lastPathComponent) { maker.choosePhoto() }.lineLimit(1).truncationMode(.middle)
           }
@@ -615,7 +638,7 @@ struct ActorInspector: View {
         Slider(value: $actor.facing, in: 0...360) { Text("Facing") }
         Slider(value: $actor.scale, in: 0.25...3) { Text("Scale") }
         HStack {
-          Button("Face Camera") { actor.facing = (maker.settings.cameraYaw + 180).truncatingRemainder(dividingBy: 360) }
+          Button("Face Camera") { actor.facing = (maker.settings.effectiveYaw + 180).truncatingRemainder(dividingBy: 360) }
           Spacer()
           Button("Duplicate") { maker.duplicate(actor.id) }
           Button("Delete", role: .destructive) { maker.remove(actor.id) }

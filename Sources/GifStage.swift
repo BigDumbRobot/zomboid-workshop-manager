@@ -150,7 +150,13 @@ struct StageSettings: Hashable {
   var sunAngle = 35.0           // degrees around the scene
   var shadows = true
   var background: RGB? = nil    // nil = from the lighting
+
+  /// The game's tiles are drawn for one view, so a setting fixes the camera to it.
+  var effectiveYaw: Double { setting != nil ? 45 : cameraYaw }
+  var effectiveElevation: Double { setting != nil ? 30 : elevation }
   var photo: URL? = nil         // a picture behind everything, instead of the ground
+  var setting: Setting? = nil   // a game-tile backdrop (locks the camera to the game's angle)
+  var settingSeed = 1
   var photoShadows = true       // characters cast shadows onto the picture
 }
 
@@ -238,13 +244,29 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     // shadows are drawn from far along the sun, past every layer
     sun.simdPosition = SIMD3(0, Float(s.lookHeight), 0) - sun.simdWorldFront * Self.cameraDistance * 1.5
     sun.light!.orthographicScale = CGFloat(max(3, s.zoom * 2.2))
-    let photo = s.photo.flatMap { u in photoCache?.0 == u ? photoCache!.1 : Self.squarePhoto(u).map { photoCache = (u, $0); return $0 } }
-    scene.background.contents = photo ?? (s.background ?? s.lighting.sky).ns
-    let groundKey = photo != nil ? "photo" : s.ground.rawValue
-    ground.isHidden = photo != nil ? !s.photoShadows : s.ground == .none
+    let yaw = s.effectiveYaw * .pi / 180, el = s.effectiveElevation * .pi / 180
+    let target = SIMD3<Float>(0, Float(s.lookHeight), 0)
+    let dir = SIMD3<Float>(Float(sin(yaw) * cos(el)), Float(sin(el)), Float(cos(yaw) * cos(el)))
+    camera.simdPosition = target + dir * Self.cameraDistance
+    camera.simdLook(at: target)
+    camera.camera!.orthographicScale = s.zoom
+
+    var backdrop: Any? = nil
+    var backdropTransform = SCNMatrix4Identity
+    lastSettings = s
+    if let setting = s.setting {
+      (backdrop, backdropTransform) = settingImage(setting, s)
+    } else if let u = s.photo {
+      backdrop = photoCache?.0 == u ? photoCache!.1 : Self.squarePhoto(u).map { photoCache = (u, $0); return $0 }
+    }
+    scene.background.contents = backdrop ?? (s.background ?? s.lighting.sky).ns
+    scene.background.contentsTransform = backdropTransform
+    let hasBackdrop = s.setting != nil || (s.photo != nil && backdrop != nil)
+    let groundKey = hasBackdrop ? "photo" : s.ground.rawValue
+    ground.isHidden = hasBackdrop ? !s.photoShadows : s.ground == .none
     if ground.geometry?.firstMaterial?.value(forKey: "ground") as? String != groundKey {
       let m = SCNMaterial()
-      if photo != nil {
+      if hasBackdrop {
         m.lightingModel = .shadowOnly   // only the characters' shadows show on the picture
       } else {
         m.diffuse.contents = Self.groundTexture(s.ground)
@@ -255,12 +277,6 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
       m.setValue(groundKey, forKey: "ground")
       ground.geometry!.materials = [m]
     }
-    let yaw = s.cameraYaw * .pi / 180, el = s.elevation * .pi / 180
-    let target = SIMD3<Float>(0, Float(s.lookHeight), 0)
-    let dir = SIMD3<Float>(Float(sin(yaw) * cos(el)), Float(sin(el)), Float(cos(yaw) * cos(el)))
-    camera.simdPosition = target + dir * Self.cameraDistance
-    camera.simdLook(at: target)
-    camera.camera!.orthographicScale = s.zoom
 
     // actors
     let ids = Set(actors.map(\.id))
@@ -307,6 +323,82 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
   }
 
   private var photoCache: (URL, NSImage)?
+  private var lastSettings = StageSettings()
+
+  static let backdropSize = 1024
+
+  // Backdrops are drawn on a background queue (a redraw can take half a second). Until the
+  // new one is ready, the last one is scaled to the new zoom so dragging stays smooth.
+  private let backdropQueue = DispatchQueue(label: "gif-maker.backdrop", qos: .userInitiated)
+  private var backdropRequest = 0
+  private var shown: (key: [AnyHashable], zoom: Double, image: CGImage?)?
+  private var mapCache: (key: [AnyHashable], map: TileMap)?   // only touched on backdropQueue
+
+  private struct BackdropJob {
+    var key: [AnyHashable], setting: Setting, seed: Int, zoom: Double, lookHeight: Float, tint: RGB?
+    var right: SIMD3<Float>, up: SIMD3<Float>
+  }
+
+  private func backdropJob(_ setting: Setting, _ s: StageSettings) -> BackdropJob {
+    let tint: RGB? = {
+      switch s.lighting {
+      case .day: return nil
+      case .golden: return RGB(1, 0.86, 0.7)
+      case .overcast: return RGB(0.8, 0.82, 0.86)
+      case .night: return RGB(0.32, 0.38, 0.58)
+      case .horror: return RGB(0.75, 0.32, 0.3)
+      }
+    }()
+    return BackdropJob(key: [setting, s.settingSeed, s.zoom, s.lookHeight, s.lighting], setting: setting, seed: s.settingSeed,
+                       zoom: s.zoom, lookHeight: Float(s.lookHeight), tint: tint, right: camera.simdWorldRight, up: camera.simdWorldUp)
+  }
+
+  /// Runs on backdropQueue.
+  private func draw(_ j: BackdropJob) -> CGImage? {
+    guard let packs = assets?.tiles else { return nil }
+    let mk: [AnyHashable] = [j.setting, j.seed]
+    var map = mapCache?.key == mk ? mapCache!.map : Backdrop.build(j.setting, seed: j.seed)
+    let img = Backdrop.render(&map, packs: packs, size: Self.backdropSize, right: j.right, up: j.up,
+                              target: SIMD3(0, j.lookHeight, 0), zoom: j.zoom, tint: j.tint)
+    mapCache = (mk, map)
+    return img
+  }
+
+  /// What to show now for the setting, and a texture transform that scales an older drawing to fit.
+  private func settingImage(_ setting: Setting, _ s: StageSettings) -> (CGImage?, SCNMatrix4) {
+    let job = backdropJob(setting, s)
+    if let shown, shown.key == job.key { return (shown.image, SCNMatrix4Identity) }
+    backdropRequest += 1
+    let request = backdropRequest
+    backdropQueue.async { [weak self] in
+      guard let self, request == self.backdropRequest else { return }
+      let img = self.draw(job)
+      DispatchQueue.main.async {
+        guard request == self.backdropRequest else { return }
+        self.shown = (job.key, job.zoom, img)
+        if self.lastSettings.setting == setting {
+          self.scene.background.contents = img
+          self.scene.background.contentsTransform = SCNMatrix4Identity
+        }
+      }
+    }
+    guard let shown, shown.key.prefix(2) == job.key.prefix(2), shown.image != nil else { return (nil, SCNMatrix4Identity) }
+    let r = CGFloat(s.zoom / shown.zoom)
+    let t = SCNMatrix4Mult(SCNMatrix4Mult(SCNMatrix4MakeTranslation(-0.5, -0.5, 0), SCNMatrix4MakeScale(r, r, 1)), SCNMatrix4MakeTranslation(0.5, 0.5, 0))
+    return (shown.image, t)
+  }
+
+  /// Makes sure the backdrop matches the camera exactly (before exporting or a snapshot).
+  func finishBackdrop() {
+    guard let setting = lastSettings.setting else { return }
+    let job = backdropJob(setting, lastSettings)
+    if shown?.key == job.key { return }
+    backdropRequest += 1
+    let img = backdropQueue.sync { draw(job) }
+    shown = (job.key, job.zoom, img)
+    scene.background.contents = img
+    scene.background.contentsTransform = SCNMatrix4Identity
+  }
 
   /// The picture cropped to a centred square, since the GIF is square.
   static func squarePhoto(_ url: URL) -> NSImage? {
@@ -440,6 +532,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     let renderer = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
     renderer.scene = scene
     renderer.pointOfView = camera
+    finishBackdrop()
     let wasPlaying = playing
     playing = false
     defer { playing = wasPlaying }
@@ -485,6 +578,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
   }
 
   func snapshot(size: Int) -> NSImage {
+    finishBackdrop()
     let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
     r.scene = scene; r.pointOfView = camera
     return r.snapshot(atTime: 0, with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)

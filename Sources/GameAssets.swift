@@ -79,6 +79,7 @@ final class GameAssets {
   private(set) var species: [Species] = []
   private(set) var models: [String: ScriptModel] = [:]
   private(set) var props: [String] = []             // ScriptModel names usable as objects
+  private(set) var tiles: TilePacks?                 // tile sprites for city/suburb/park backdrops
 
   static func load(gameApp: String) -> GameAssets? {
     let media = URL(fileURLWithPath: gameApp).appendingPathComponent("Contents/Java/media")
@@ -139,6 +140,7 @@ final class GameAssets {
     }
     for k in clips.keys { clips[k]!.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
     readScriptModels()
+    tiles = TilePacks.load(media: media)
 
     let body = (try? fm.contentsOfDirectory(atPath: media.appendingPathComponent("textures/Body").path)) ?? []
     func skins(_ test: (String) -> Bool) -> [String] {
