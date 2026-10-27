@@ -77,6 +77,7 @@ struct Prop: Identifiable, Hashable {
   var scale = 1.0
   var size = 0.8                      // pictures: height in metres
   var billboard = false               // pictures: always face the camera
+  var castsShadow = true
 
   var isImage: Bool { if case .image = source { return true }; return false }
 }
@@ -148,8 +149,9 @@ struct StageSettings: Hashable {
   var lighting = Lighting.day
   var sunAngle = 35.0           // degrees around the scene
   var shadows = true
-  var fog = 0.0                 // 0…1
   var background: RGB? = nil    // nil = from the lighting
+  var photo: URL? = nil         // a picture behind everything, instead of the ground
+  var photoShadows = true       // characters cast shadows onto the picture
 }
 
 // MARK: renderer
@@ -181,15 +183,18 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     sun.light!.shadowSampleCount = 8
     sun.light!.shadowRadius = 2
     sun.light!.shadowColor = NSColor(white: 0, alpha: 0.55)
-    sun.light!.orthographicScale = 6
+    sun.light!.automaticallyAdjustsShadowProjection = false
+    sun.light!.shadowMapSize = CGSize(width: 2048, height: 2048)
+    sun.light!.zNear = 1
+    sun.light!.zFar = CGFloat(Self.cameraDistance) * 3
     scene.rootNode.addChildNode(sun)
     ambient.light = SCNLight()
     ambient.light!.type = .ambient
     scene.rootNode.addChildNode(ambient)
     camera.camera = SCNCamera()
     camera.camera!.usesOrthographicProjection = true
-    camera.camera!.zNear = 0.1
-    camera.camera!.zFar = 100
+    camera.camera!.zNear = 1
+    camera.camera!.zFar = Double(Self.cameraDistance) * 2
     scene.rootNode.addChildNode(camera)
   }
 
@@ -197,7 +202,32 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
 
   // MARK: apply the description
 
-  func apply(actors: [Actor], props: [Prop], settings s: StageSettings) {
+  // Layers: the camera is orthographic, so sliding something along the view direction
+  // doesn't change where it appears or its size, only what it covers. Each layer gets its
+  // own depth band in front of the ground. In the shadow pass the "view" is the light,
+  // so the same slide runs along the light and shadows stay where they belong.
+  static let cameraDistance: Float = 2000
+  static let layerSpacing: Float = 40
+  static let layerModifier = """
+  #pragma arguments
+  float layerShift;
+  #pragma body
+  float4 towardViewer = scn_node.inverseModelViewTransform * float4(0.0, 0.0, 1.0, 0.0);
+  _geometry.position.xyz += towardViewer.xyz * layerShift;
+  """
+
+  static func setLayer(_ node: SCNNode, shift: Float) {
+    node.enumerateHierarchy { n, _ in
+      for m in n.geometry?.materials ?? [] {
+        var mods = m.shaderModifiers ?? [:]
+        if mods[.geometry] == nil { mods[.geometry] = layerModifier; m.shaderModifiers = mods }
+        m.setValue(NSNumber(value: shift), forKey: "layerShift")
+      }
+    }
+  }
+
+  /// `order` lists every actor and prop id, front first.
+  func apply(actors: [Actor], props: [Prop], order: [UUID] = [], settings s: StageSettings) {
     lock.lock(); defer { lock.unlock() }
     // lights, ground, camera
     let (sc, si) = s.lighting.sun, (ac, ai) = s.lighting.ambient
@@ -205,28 +235,32 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     sun.light!.castsShadow = s.shadows
     ambient.light!.color = ac.ns; ambient.light!.intensity = ai
     sun.eulerAngles = SCNVector3(-0.95, CGFloat(s.sunAngle * .pi / 180), 0)
-    scene.background.contents = (s.background ?? s.lighting.sky).ns
-    ground.isHidden = s.ground == .none
-    if ground.geometry?.firstMaterial?.value(forKey: "ground") as? String != s.ground.rawValue {
+    // shadows are drawn from far along the sun, past every layer
+    sun.simdPosition = SIMD3(0, Float(s.lookHeight), 0) - sun.simdWorldFront * Self.cameraDistance * 1.5
+    sun.light!.orthographicScale = CGFloat(max(3, s.zoom * 2.2))
+    let photo = s.photo.flatMap { u in photoCache?.0 == u ? photoCache!.1 : Self.squarePhoto(u).map { photoCache = (u, $0); return $0 } }
+    scene.background.contents = photo ?? (s.background ?? s.lighting.sky).ns
+    let groundKey = photo != nil ? "photo" : s.ground.rawValue
+    ground.isHidden = photo != nil ? !s.photoShadows : s.ground == .none
+    if ground.geometry?.firstMaterial?.value(forKey: "ground") as? String != groundKey {
       let m = SCNMaterial()
-      m.diffuse.contents = Self.groundTexture(s.ground)
-      m.diffuse.wrapS = .repeat; m.diffuse.wrapT = .repeat
-      m.diffuse.contentsTransform = SCNMatrix4MakeScale(30, 30, 1)
-      m.lightingModel = .lambert
-      m.setValue(s.ground.rawValue, forKey: "ground")
+      if photo != nil {
+        m.lightingModel = .shadowOnly   // only the characters' shadows show on the picture
+      } else {
+        m.diffuse.contents = Self.groundTexture(s.ground)
+        m.diffuse.wrapS = .repeat; m.diffuse.wrapT = .repeat
+        m.diffuse.contentsTransform = SCNMatrix4MakeScale(30, 30, 1)
+        m.lightingModel = .lambert
+      }
+      m.setValue(groundKey, forKey: "ground")
       ground.geometry!.materials = [m]
     }
     let yaw = s.cameraYaw * .pi / 180, el = s.elevation * .pi / 180
     let target = SIMD3<Float>(0, Float(s.lookHeight), 0)
     let dir = SIMD3<Float>(Float(sin(yaw) * cos(el)), Float(sin(el)), Float(cos(yaw) * cos(el)))
-    camera.simdPosition = target + dir * 20
+    camera.simdPosition = target + dir * Self.cameraDistance
     camera.simdLook(at: target)
     camera.camera!.orthographicScale = s.zoom
-    let bg = (s.background ?? s.lighting.sky).ns
-    scene.fogColor = bg
-    scene.fogStartDistance = s.fog > 0 ? CGFloat(26 - 10 * s.fog) : 0
-    scene.fogEndDistance = s.fog > 0 ? CGFloat(30 - 6 * s.fog) : 0
-    scene.fogDensityExponent = 1
 
     // actors
     let ids = Set(actors.map(\.id))
@@ -260,7 +294,26 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
         n.constraints = p.billboard ? [{ let c = SCNBillboardConstraint(); c.freeAxes = .Y; return c }()] : nil
       }
       n.simdTransform = Self.placement(x: p.x, y: p.y, z: p.z, facing: p.facing, tilt: p.tilt, scale: p.scale)
+      n.enumerateHierarchy { c, _ in c.castsShadow = p.castsShadow }
     }
+
+    // layers: back of the list nearest the ground
+    let ranked = order + actors.map(\.id).filter { !order.contains($0) } + props.map(\.id).filter { !order.contains($0) }
+    for (i, id) in ranked.reversed().enumerated() {
+      let shift = 1 + Float(i) * Self.layerSpacing
+      if let r = rigs[id] { Self.setLayer(r.node, shift: shift) }
+      if let n = propNodes[id]?.1 { Self.setLayer(n, shift: shift) }
+    }
+  }
+
+  private var photoCache: (URL, NSImage)?
+
+  /// The picture cropped to a centred square, since the GIF is square.
+  static func squarePhoto(_ url: URL) -> NSImage? {
+    guard let img = NSImage(contentsOf: url), let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+    let side = min(cg.width, cg.height)
+    guard let crop = cg.cropping(to: CGRect(x: (cg.width - side) / 2, y: (cg.height - side) / 2, width: side, height: side)) else { return nil }
+    return NSImage(cgImage: crop, size: NSSize(width: side, height: side))
   }
 
   static func placement(x: Double, y: Double, z: Double, facing: Double, tilt: Double, scale: Double) -> simd_float4x4 {

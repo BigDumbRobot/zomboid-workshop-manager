@@ -13,6 +13,8 @@ final class GifMaker: ObservableObject {
   @Published var loadError: String?
   @Published var actors: [Actor] = []
   @Published var props: [Prop] = []
+  /// Layer order of every character and prop, front first. The background is always behind.
+  @Published var order: [UUID] = []
   @Published var settings = StageSettings()
   @Published var selection: UUID?
   @Published var playing = true
@@ -27,9 +29,9 @@ final class GifMaker: ObservableObject {
   private var bag: Set<AnyCancellable> = []
 
   init() {
-    Publishers.CombineLatest3($actors, $props, $settings)
+    Publishers.CombineLatest4($actors, $props, $order, $settings)
       .receive(on: RunLoop.main)
-      .sink { [weak self] a, p, s in self?.stage.apply(actors: a, props: p, settings: s) }
+      .sink { [weak self] a, p, o, s in self?.stage.apply(actors: a, props: p, order: o, settings: s) }
       .store(in: &bag)
     $playing.sink { [weak self] on in self?.stage.setPlaying(on) }.store(in: &bag)
   }
@@ -64,7 +66,34 @@ final class GifMaker: ObservableObject {
     setKind(&x, kind, a)
     if randomOutfit, kind.human { x.clothes = outfitItems(randomOutfitName(for: x), female: kind.female, random: true) }
     actors.append(x)
+    order.insert(x.id, at: 0)
     selection = x.id
+  }
+
+  /// Back to a fresh scene with one zombie.
+  func reset() {
+    actors = []; props = []; order = []
+    settings = StageSettings()
+    size = 256; fps = 15; autoLength = true; seconds = 2; limitSize = true
+    status = nil
+    playing = true
+    addActor(.maleZombie, randomOutfit: true)
+  }
+
+  // MARK: layers
+
+  func layerName(_ id: UUID) -> String? {
+    actors.first { $0.id == id }?.name ?? props.first { $0.id == id }?.name
+  }
+
+  func moveLayers(from: IndexSet, to: Int) { order.move(fromOffsets: from, toOffset: to) }
+
+  func bringToFront(_ id: UUID) { order.removeAll { $0 == id }; order.insert(id, at: 0) }
+  func sendToBack(_ id: UUID) { order.removeAll { $0 == id }; order.append(id) }
+  func step(_ id: UUID, by d: Int) {
+    guard let i = order.firstIndex(of: id) else { return }
+    let j = min(max(i + d, 0), order.count - 1)
+    order.swapAt(i, j)
   }
 
   func setKind(_ x: inout Actor, _ kind: ActorKind, _ a: GameAssets) {
@@ -127,17 +156,18 @@ final class GifMaker: ObservableObject {
   func duplicate(_ id: UUID) {
     if var a = actors.first(where: { $0.id == id }) {
       a.id = UUID(); a.x += 0.5; a.z += 0.3; a.offset += 0.17
-      actors.append(a); selection = a.id
+      actors.append(a); order.insert(a.id, at: order.firstIndex(of: id) ?? 0); selection = a.id
     } else if var p = props.first(where: { $0.id == id }) {
       p.id = UUID(); p.x += 0.4
-      props.append(p); selection = p.id
+      props.append(p); order.insert(p.id, at: order.firstIndex(of: id) ?? 0); selection = p.id
     }
   }
 
   func remove(_ id: UUID) {
     actors.removeAll { $0.id == id }
     props.removeAll { $0.id == id }
-    if selection == id { selection = actors.first?.id ?? props.first?.id }
+    order.removeAll { $0 == id }
+    if selection == id { selection = order.first }
   }
 
   func move(_ id: UUID, x: Double, z: Double) {
@@ -150,7 +180,14 @@ final class GifMaker: ObservableObject {
   func addGameProp(_ name: String) {
     var p = Prop(name: name, source: .game(name))
     p.x = Double.random(in: -0.8...0.8); p.z = Double.random(in: -0.8...0.8)
-    props.append(p); selection = p.id
+    props.append(p); order.insert(p.id, at: 0); selection = p.id
+  }
+
+  func choosePhoto() {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.image]
+    panel.message = "Choose a photo for the background. It's cropped to a square from the centre."
+    if panel.runModal() == .OK, let url = panel.url { settings.photo = url }
   }
 
   func addFiles() {
@@ -163,9 +200,9 @@ final class GifMaker: ObservableObject {
       let ext = url.pathExtension.lowercased()
       let isModel = ["obj", "usdz", "usd", "usda", "usdc", "dae", "scn", "abc", "ply", "stl", "x"].contains(ext)
       var p = Prop(name: url.deletingPathExtension().lastPathComponent, source: isModel ? .file(url) : .image(url))
-      if !isModel { p.billboard = true; p.facing = settings.cameraYaw }
+      if !isModel { p.billboard = true; p.facing = settings.cameraYaw; p.castsShadow = false }
       p.x = Double.random(in: -0.8...0.8); p.z = Double.random(in: -0.8...0.8)
-      props.append(p); selection = p.id
+      props.append(p); order.insert(p.id, at: 0); selection = p.id
     }
   }
 
@@ -358,24 +395,34 @@ struct SceneSidebar: View {
   @ObservedObject var maker: GifMaker
   let assets: GameAssets
   @State private var pickingProp = false
+  @State private var confirmReset = false
 
   var body: some View {
     VStack(spacing: 0) {
       List(selection: $maker.selection) {
-        Section("Characters") {
-          ForEach(maker.actors) { a in
-            Label(a.name, systemImage: a.kind == .animal ? "pawprint" : (a.kind.zombie ? "figure.walk.motion" : "figure.stand")).tag(a.id)
+        Section {
+          ForEach(maker.order, id: \.self) { id in
+            if let name = maker.layerName(id) {
+              Label(name, systemImage: icon(id)).tag(id)
+                .contextMenu {
+                  Button("Bring to Front") { maker.bringToFront(id) }
+                  Button("Bring Forward") { maker.step(id, by: -1) }
+                  Button("Send Backward") { maker.step(id, by: 1) }
+                  Button("Send to Back") { maker.sendToBack(id) }
+                  Divider()
+                  Button("Duplicate") { maker.duplicate(id) }
+                  Button("Delete") { maker.remove(id) }
+                }
+            }
           }
+          .onMove(perform: maker.moveLayers)
+          Label(maker.settings.photo != nil ? "Background: photo" : "Background: \(maker.settings.ground.label.lowercased())",
+                systemImage: "photo.on.rectangle")
+            .foregroundStyle(.secondary)
+            .selectionDisabled()
+        } header: {
+          Text("Layers (front at the top, drag to reorder)")
         }
-        Section("Props") {
-          ForEach(maker.props) { p in
-            Label(p.name, systemImage: p.isImage ? "photo" : "cube").tag(p.id)
-          }
-        }
-      }
-      .contextMenu(forSelectionType: UUID.self) { ids in
-        Button("Duplicate") { ids.forEach(maker.duplicate) }
-        Button("Delete") { ids.forEach(maker.remove) }
       }
       .onDeleteCommand { if let s = maker.selection { maker.remove(s) } }
       HStack {
@@ -386,20 +433,35 @@ struct SceneSidebar: View {
           Button("Game Item…") { pickingProp = true }
           Button("Picture or 3D Model File…") { maker.addFiles() }
         } label: { Label("Prop", systemImage: "plus") }
+        Spacer()
+        Button { confirmReset = true } label: { Label("Reset", systemImage: "arrow.counterclockwise") }
+          .help("Start over with a fresh scene")
       }
       .menuStyle(.borderlessButton)
-      .fixedSize()
       .padding(8)
+      .confirmationDialog("Start over?", isPresented: $confirmReset) {
+        Button("Reset Scene", role: .destructive) { maker.reset() }
+      } message: {
+        Text("Removes every character and prop and puts the camera, background, light and export settings back to their defaults.")
+      }
       .popover(isPresented: $pickingProp) {
         SearchList(items: assets.props, prompt: "Search \(assets.props.count) game items") { maker.addGameProp($0); pickingProp = false }
       }
       Divider()
-      SceneSettingsForm(settings: $maker.settings)
+      SceneSettingsForm(maker: maker, settings: $maker.settings)
     }
+  }
+
+  func icon(_ id: UUID) -> String {
+    if let a = maker.actors.first(where: { $0.id == id }) {
+      return a.kind == .animal ? "pawprint" : (a.kind.zombie ? "figure.walk.motion" : "figure.stand")
+    }
+    return maker.props.first { $0.id == id }?.isImage == true ? "photo" : "cube"
   }
 }
 
 struct SceneSettingsForm: View {
+  @ObservedObject var maker: GifMaker
   @Binding var settings: StageSettings
 
   var body: some View {
@@ -416,12 +478,27 @@ struct SceneSettingsForm: View {
         Slider(value: $settings.zoom, in: 0.3...8) { Text("Zoom") }
         Slider(value: $settings.lookHeight, in: 0...2) { Text("Height") }
       }
-      Section("Look") {
-        Picker("Ground", selection: $settings.ground) { ForEach(Ground.allCases) { Text($0.label).tag($0) } }
+      Section("Background") {
+        Picker("Show", selection: Binding(get: { settings.photo != nil }, set: { on in
+          if on { maker.choosePhoto() } else { settings.photo = nil }
+        })) {
+          Text("Ground").tag(false)
+          Text("Photo").tag(true)
+        }
+        .pickerStyle(.segmented)
+        if let photo = settings.photo {
+          LabeledContent("Photo") {
+            Button(photo.lastPathComponent) { maker.choosePhoto() }.lineLimit(1).truncationMode(.middle)
+          }
+          Toggle("Shadows on the photo", isOn: $settings.photoShadows)
+        } else {
+          Picker("Ground", selection: $settings.ground) { ForEach(Ground.allCases) { Text($0.label).tag($0) } }
+        }
+      }
+      Section("Light") {
         Picker("Light", selection: $settings.lighting) { ForEach(Lighting.allCases) { Text($0.label).tag($0) } }
         Slider(value: $settings.sunAngle, in: 0...360) { Text("Sun") }
         Toggle("Shadows", isOn: $settings.shadows)
-        Slider(value: $settings.fog, in: 0...1) { Text("Fog") }
         HStack {
           Toggle("Custom sky", isOn: Binding(get: { settings.background != nil },
                                              set: { settings.background = $0 ? settings.lighting.sky : nil }))
@@ -626,6 +703,7 @@ struct PropInspector: View {
           Slider(value: $prop.size, in: 0.1...4) { Text("Picture size") }
           Toggle("Always face the camera", isOn: $prop.billboard)
         }
+        Toggle("Casts a shadow", isOn: $prop.castsShadow)
         HStack {
           Button("Lay Flat") { prop.tilt = prop.tilt == 90 ? 0 : 90 }
           Spacer()
