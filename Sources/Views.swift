@@ -167,7 +167,8 @@ struct ProjectDetail: View {
       .padding(20)
       .frame(maxWidth: 1400, alignment: .leading)
     }
-    .onAppear { draft = project.page }
+    .onAppear { draft = item.draft ?? project.page }
+    .onChange(of: draft) { _, d in item.draft = d == project.page ? nil : d }
     .onChange(of: item.busy) { _, busy in if busy == nil { draft = project.page } }
     .disabled(item.busy != nil)
   }

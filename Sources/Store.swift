@@ -32,6 +32,8 @@ final class ItemState: ObservableObject, Identifiable {
   @Published var busy: String?
   @Published var message: String?
   @Published var error: String?
+  /// Unsaved page edits, kept here so they survive switching to another mod.
+  var draft: PageText?
 
   init(project: Project) { self.project = project }
 
