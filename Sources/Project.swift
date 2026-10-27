@@ -85,6 +85,7 @@ func countIDBlocks(_ text: String) -> Int {
 struct CheckResult {
   var errors: [String] = []
   var warnings: [String] = []
+  var excluded: [String] = []
   var modIDs: [String] = []
   var mapFolders: [String] = []
 }
@@ -97,7 +98,33 @@ final class Project: Identifiable {
 
   var workshopTxt: URL { folder.appendingPathComponent("workshop.txt") }
   var contents: URL { folder.appendingPathComponent("Contents") }
-  var preview: URL { folder.appendingPathComponent("preview.png") }
+  var optionsFile: URL { folder.appendingPathComponent("workshop-manager.json") }
+
+  /// App-only settings kept next to workshop.txt (the game ignores the file).
+  struct Options: Codable, Equatable {
+    /// Preview image file name in the project folder.
+    var preview = "preview.png"
+    /// true: Steam's limits (PNG/JPG/GIF, any size, under 1 MB). false: the game's (square 256/512 PNG).
+    var steamPreviewRules = false
+  }
+  var options = Options()
+
+  var preview: URL { folder.appendingPathComponent(options.preview) }
+
+  func saveOptions() throws {
+    if options == Options() {
+      try? FileManager.default.removeItem(at: optionsFile)
+    } else {
+      let e = JSONEncoder()
+      e.outputFormatting = [.prettyPrinted, .sortedKeys]
+      try e.encode(options).write(to: optionsFile, options: .atomic)
+    }
+  }
+
+  /// Files to upload and files left out by .workshopignore.
+  func uploadFiles() -> UploadFiles {
+    UploadFiles(contents: contents, rules: IgnoreRules(project: folder, contents: contents))
+  }
 
   init(folder: URL) {
     self.folder = folder
@@ -130,6 +157,11 @@ final class Project: Identifiable {
       }
     }
     workshopID = id
+    if let d = try? Data(contentsOf: optionsFile), let o = try? JSONDecoder().decode(Options.self, from: d) {
+      options = o
+    } else {
+      options = Options()
+    }
     page = PageText(title: title, description: description, tags: tags, visibility: Visibility(word: visibility))
   }
 
@@ -177,16 +209,30 @@ final class Project: Identifiable {
     var r = CheckResult()
     let fm = FileManager.default
     func isDir(_ u: URL) -> Bool { (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+    let rules = IgnoreRules(project: folder, contents: contents)
+    let files = UploadFiles(contents: contents, rules: rules)
+    let contentsRoot = contents.standardizedFileURL.path + "/"
+    func ignored(_ u: URL) -> Bool {
+      rules.isIgnored(String(u.standardizedFileURL.path.dropFirst(contentsRoot.count)), isDirectory: isDir(u))
+    }
     func entries(_ u: URL) -> [URL] {
       ((try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
-        .filter { $0.lastPathComponent != ".DS_Store" }
+        .filter { $0.lastPathComponent != ".DS_Store" && !ignored($0) }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    // Preview: PNG, at most 1,024,000 bytes, square 256 or 512 px.
     if !fm.fileExists(atPath: preview.path) {
-      r.errors.append("preview.png is missing next to workshop.txt.")
+      r.errors.append("\(options.preview) is missing next to workshop.txt.")
+    } else if options.steamPreviewRules {
+      // Steam: PNG, JPG or GIF under 1 MB, any size.
+      let size = (try? fm.attributesOfItem(atPath: preview.path)[.size] as? Int) ?? 0
+      if size >= 1_048_576 { r.errors.append("\(options.preview) is \(size / 1024) KB. Steam allows less than 1 MB.") }
+      if !["png", "jpg", "jpeg", "gif"].contains(preview.pathExtension.lowercased()) {
+        r.errors.append("\(options.preview): Steam previews must be PNG, JPG or GIF.")
+      }
+      r.warnings.append("The preview follows Steam's rules, not the game's. The in-game uploader will refuse this project; upload it from this app.")
     } else {
+      // Game: PNG, at most 1,024,000 bytes, square 256 or 512 px.
       let size = (try? fm.attributesOfItem(atPath: preview.path)[.size] as? Int) ?? 0
       if size > 1_024_000 { r.errors.append("preview.png is \(size / 1024) KB. The game allows at most 1000 KB.") }
       if let rep = NSImageRep(contentsOf: preview) {
@@ -266,17 +312,24 @@ final class Project: Identifiable {
       }
     }
 
-    // Blocked file types (SteamWorkshopItem.validateFileTypes).
+    // Blocked file types (SteamWorkshopItem.validateFileTypes); excluded files don't count.
     let blocked = [".exe", ".dll", ".bat", ".app", ".dylib", ".sh", ".so", ".zip"]
-    if let walker = fm.enumerator(at: contents, includingPropertiesForKeys: [.isDirectoryKey]) {
-      for case let u as URL in walker where !isDir(u) {
-        let name = u.lastPathComponent
-        if name.lowercased().hasSuffix("pyramid.zip") { continue }
-        if blocked.contains(where: { name.hasSuffix($0) }) {
-          r.errors.append("\(u.path.replacingOccurrences(of: contents.path + "/", with: "")): the game does not allow \(blocked.joined(separator: " ")) files.")
-        }
+    for rel in files.included.keys.sorted() {
+      let name = (rel as NSString).lastPathComponent
+      if name.lowercased().hasSuffix("pyramid.zip") { continue }
+      if blocked.contains(where: { name.hasSuffix($0) }) {
+        r.errors.append("\(rel): the game does not allow \(blocked.joined(separator: " ")) files. Exclude it with .workshopignore.")
       }
     }
+    // The game loads your local Contents, so an excluded file the game uses
+    // exists for you but not for the server: "File doesn't exist on the server".
+    let risky = files.excluded.filter { p in
+      ["/media/lua/", "/media/scripts/"].contains { p.contains($0) } && !p.hasSuffix("/") || p.hasSuffix("/media/") || p.hasSuffix("/lua/")
+    }
+    for p in risky.prefix(5) {
+      r.warnings.append("\(p) is excluded from the upload but the game loads it from your local copy. Players will be missing it and you may be kicked for a checksum mismatch.")
+    }
+    r.excluded = files.excluded
     return r
   }
 }
@@ -302,8 +355,8 @@ func listFiles(_ root: URL) -> [String: URL] {
   return out
 }
 
-func compareFolders(local: URL, steam: URL) -> [FileDifference] {
-  let a = listFiles(local), b = listFiles(steam)
+func compareFolders(local: [String: URL], steam: URL) -> [FileDifference] {
+  let a = local, b = listFiles(steam)
   var out: [FileDifference] = []
   for (path, url) in a {
     if let other = b[path] {

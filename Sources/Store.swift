@@ -151,7 +151,7 @@ final class Store: ObservableObject {
       item.content = item.steam == nil ? .unknown : .steamCopyMissing
       return
     }
-    let diffs = compareFolders(local: item.project.contents, steam: URL(fileURLWithPath: folder))
+    let diffs = compareFolders(local: item.project.uploadFiles().included, steam: URL(fileURLWithPath: folder))
     item.content = diffs.isEmpty ? .match : .differs(diffs)
   }
 
@@ -332,10 +332,17 @@ final class Store: ObservableObject {
   private func submitAll(_ item: ItemState, note: String) async throws -> String? {
     guard let wid = item.project.workshopID else { return nil }
     let p = item.project.page
+    // Upload a copy of Contents without the excluded files.
+    item.busy = "Preparing files"
+    let staging = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("Zomboid Workshop Manager/staging/\(wid)/Contents")
+    let files = item.project.uploadFiles()
+    try files.stage(at: staging)
+    defer { try? FileManager.default.removeItem(at: staging.deletingLastPathComponent()) }
     let update = Steam.Update(
       id: wid, title: p.title, description: item.project.submitDescription(item.check),
       visibility: (p.title == "Mod Template" ? Visibility.private : p.visibility).rawValue, tags: p.tags,
-      contentFolder: item.project.contents.path, previewFile: item.project.preview.path, changeNote: note)
+      contentFolder: staging.path, previewFile: item.project.preview.path, changeNote: note)
     let raw = try await helper(["submit"], input: try JSONEncoder().encode(update), progress: progressSetter(item))
     setBaseline(wid, p)
     // Lets Zomboid Server Monitor (or anything else listening) react right away.
@@ -370,16 +377,43 @@ final class Store: ObservableObject {
     saveLocalPage(item, p)
   }
 
-  func choosePreview(_ item: ItemState, from url: URL) {
+  /// Whether an image meets the game's preview rules (square 256/512 PNG, at most 1,024,000 bytes).
+  nonisolated static func meetsGameRules(_ url: URL) -> Bool {
+    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? .max
+    guard url.pathExtension.lowercased() == "png", size <= 1_024_000, let rep = NSImageRep(contentsOf: url) else { return false }
+    return rep.pixelsWide == rep.pixelsHigh && (rep.pixelsWide == 256 || rep.pixelsWide == 512)
+  }
+
+  /// Copies a new preview into the project. `steamRules` keeps its format and size.
+  func choosePreview(_ item: ItemState, from url: URL, steamRules: Bool) {
     run(item, "Copying preview image") {
       let fm = FileManager.default
-      if fm.fileExists(atPath: item.project.preview.path) {
-        let backup = item.project.folder.appendingPathComponent("preview.previous.png")
+      let project = item.project
+      let name = steamRules ? "preview.\(url.pathExtension.lowercased())" : "preview.png"
+      let target = project.folder.appendingPathComponent(name)
+      // Keep the old image as preview.previous.<ext>.
+      if fm.fileExists(atPath: project.preview.path) {
+        let backup = project.folder.appendingPathComponent("preview.previous.\(project.preview.pathExtension)")
         try? fm.removeItem(at: backup)
-        try fm.moveItem(at: item.project.preview, to: backup)
+        try fm.copyItem(at: project.preview, to: backup)
       }
-      try fm.copyItem(at: url, to: item.project.preview)
-      return "Preview image replaced. The old one is saved as preview.previous.png. It goes to Steam with the next upload."
+      if url.standardizedFileURL != target.standardizedFileURL {
+        try? fm.removeItem(at: target)
+        try fm.copyItem(at: url, to: target)
+      }
+      project.options.preview = name
+      project.options.steamPreviewRules = steamRules
+      try project.saveOptions()
+      return "Preview image set to \(name)\(steamRules ? " (Steam's rules)" : ""). The old one is kept as preview.previous.*. It goes to Steam with the next upload."
+    }
+  }
+
+  /// Back to the game's rules, using preview.png.
+  func useGamePreviewRules(_ item: ItemState) {
+    run(item, "Switching preview rules") {
+      item.project.options = Project.Options()
+      try item.project.saveOptions()
+      return "The preview follows the game's rules again (preview.png)."
     }
   }
 

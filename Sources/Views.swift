@@ -324,9 +324,11 @@ struct ProjectDetail: View {
 
   func pickPreview() {
     let panel = NSOpenPanel()
-    panel.allowedContentTypes = [.png]
-    panel.message = "Choose a square PNG, 256×256 or 512×512, at most 1000 KB"
-    if panel.runModal() == .OK, let url = panel.url { store.choosePreview(item, from: url) }
+    panel.allowedContentTypes = [.png, .jpeg, .gif]
+    panel.message = "Best: a square PNG, 256×256 or 512×512, at most 1000 KB. Other PNG, JPG or GIF images under 1 MB use Steam's rules."
+    if panel.runModal() == .OK, let url = panel.url {
+      store.choosePreview(item, from: url, steamRules: !Store.meetsGameRules(url))
+    }
   }
 
   // MARK: checks
