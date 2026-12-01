@@ -7,6 +7,7 @@ struct ContentView: View {
   @EnvironmentObject var store: Store
   @Environment(\.openWindow) private var openWindow
   @State private var confirmPullAll = false
+  @State private var pullAllPlans: [String: SyncPlan] = [:]
 
   var body: some View {
     NavigationSplitView {
@@ -35,15 +36,14 @@ struct ContentView: View {
     }
     .toolbar {
       ToolbarItem {
-        let differing = store.items.filter { [.steamEdited, .bothEdited, .differs].contains($0.page) }
+        let differing = store.pullable
         if differing.count > 1 {
-          Button { confirmPullAll = true } label: { Label("Use Steam's Page for All", systemImage: "arrow.down.doc") }
-            .help("Write the Steam page into workshop.txt for every project whose page differs")
+          Button { pullAllPlans = store.pullAllPlans(); confirmPullAll = true } label: { Label("Use Steam's Page for All", systemImage: "arrow.down.doc") }
+            .help("Write the Steam page into workshop.txt for every project whose page differs. Projects with unsaved edits are skipped.")
             .confirmationDialog("Use the Steam page for \(differing.count) projects?", isPresented: $confirmPullAll) {
-              Button("Update \(differing.count) workshop.txt Files") { store.pullAllPages() }
+              Button("Update \(differing.count) workshop.txt Files") { store.pullAllPages(pullAllPlans) }
             } message: {
-              Text(differing.map { $0.project.page.title }.joined(separator: ", ")
-                + "\n\nEach workshop.txt gets the title, description, tags and visibility from Steam.")
+              Text(differing.map { store.pullSummary($0) }.joined(separator: "\n\n"))
             }
         }
       }
@@ -79,7 +79,9 @@ struct ProjectRow: View {
       PreviewImage(url: item.project.preview, size: 34)
       VStack(alignment: .leading, spacing: 2) {
         Text(item.project.page.title.isEmpty ? item.project.id : item.project.page.title).lineLimit(1)
-        Text(summary).font(.caption).foregroundStyle(item.needsAttention ? .orange : .secondary).lineLimit(1)
+        Text(summary).font(.caption).foregroundStyle(item.needsAttention ? .orange : .secondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .help(summary)
       }
       Spacer()
       if let wid = item.project.workshopID {
@@ -96,19 +98,15 @@ struct ProjectRow: View {
     .padding(.vertical, 2)
   }
 
+  /// Everything that needs attention, never cut off.
   var summary: String {
-    if !item.check.errors.isEmpty { return "Fails the game's upload checks" }
-    switch item.page {
-    case .notPublished: return "Not published yet"
-    case .steamEdited: return "Page edited on Steam"
-    case .localEdited: return "Page changes not uploaded"
-    case .bothEdited: return "Page edited here and on Steam"
-    case .differs: return "Page differs from Steam"
-    default: break
-    }
-    if case .differs(let d) = item.content { return "\(d.count) file\(d.count == 1 ? "" : "s") not uploaded" }
-    if item.page == .unknown { return "Not checked yet" }
-    return "Up to date"
+    if item.project.workshopID == nil { return item.check.errors.isEmpty ? "Not published yet" : "Fails the game's upload checks" }
+    var lines = item.check.errors.isEmpty ? [] : ["Fails the game's upload checks"]
+    lines += item.syncNotes
+    if !item.unsaved.isEmpty { lines.append("Unsaved edits: " + item.unsaved.map(\.rawValue).joined(separator: ", ")) }
+    if case .differs(let d) = item.content { lines.append("\(d.count) file\(d.count == 1 ? "" : "s") not uploaded") }
+    if lines.isEmpty { return item.page == .unknown ? "Not checked yet" : "Up to date" }
+    return lines.joined(separator: "\n")
   }
 }
 
@@ -148,25 +146,28 @@ struct ProjectDetail: View {
   @EnvironmentObject var store: Store
   @Environment(\.openWindow) private var openWindow
   @ObservedObject var item: ItemState
-  @State private var draft = PageText(title: "", description: "", tags: [], visibility: .public)
   @State private var changeNote = ""
-  @State private var showSteamText = false
-  @State private var confirmOverwrite = false
   @State private var confirmUpload = false
   @AppStorage("showPreview") private var showPreview = true
 
   var project: Project { item.project }
-  var editing: Bool { draft != project.page }
+  var editing: Bool { !item.unsaved.isEmpty }
   var uploadBlocked: Bool { [.steamEdited, .bothEdited, .differs].contains(item.page) }
 
   var body: some View {
+    ScrollViewReader { scroller in
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
         header
         if let b = item.busy { Banner(color: .blue, symbol: "arrow.triangle.2.circlepath", text: b) }
         if let e = item.error { Banner(color: .red, symbol: "exclamationmark.octagon", text: e) }
         if let m = item.message { Banner(color: .green, symbol: "checkmark.circle", text: m) }
-        pageSyncBanner
+        if !item.syncNotes.isEmpty {
+          HStack {
+            Banner(color: .orange, symbol: "arrow.left.arrow.right", text: "Not in sync with Steam\n" + item.syncNotes.joined(separator: "\n"))
+            Button("Show Sync Buttons") { withAnimation { scroller.scrollTo("sync", anchor: .center) } }
+          }
+        }
         if let wid = project.workshopID {
           StatsBox(snapshots: store.history.snapshots(wid)).id("\(wid)-\(store.historyVersion)")
         }
@@ -178,10 +179,12 @@ struct ProjectDetail: View {
       .padding(20)
       .frame(maxWidth: 1400, alignment: .leading)
     }
-    .onAppear { draft = item.draft ?? project.page }
-    .onChange(of: draft) { _, d in item.draft = d == project.page ? nil : d }
-    .onChange(of: item.busy) { _, busy in if busy == nil { draft = project.page } }
     .disabled(item.busy != nil)
+    }
+    // Outside .disabled, so the sheet's buttons keep working.
+    .sheet(item: $item.plan) { plan in
+      SyncSheet(item: item, plan: plan).environmentObject(store).id(plan.id)
+    }
   }
 
   // MARK: header
@@ -202,83 +205,11 @@ struct ProjectDetail: View {
               NSWorkspace.shared.open(URL(string: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(wid)")!)
             }
           }
-          Button("Reload") { store.reloadLocal(item); draft = project.page }
+          Button("Reload") { store.reloadLocal(item) }
+            .help("Read workshop.txt and Contents again. Unsaved edits are kept.")
         }
         .controlSize(.small)
       }
-    }
-  }
-
-  // MARK: page sync
-
-  @ViewBuilder var pageSyncBanner: some View {
-    switch item.page {
-    case .steamEdited, .bothEdited, .differs:
-      VStack(alignment: .leading, spacing: 8) {
-        Banner(color: .orange, symbol: "arrow.left.arrow.right", text: pageSyncText)
-        HStack {
-          Button("Use Steam's Page") { store.pullPage(item) }
-            .help("Write the Steam page's title, description, tags and visibility into workshop.txt")
-          Button("Send Mine to Steam…") { confirmOverwrite = true }
-            .help("Replace the Steam page text with workshop.txt. Files are not uploaded.")
-          Button(showSteamText ? "Hide Steam's Text" : "Compare") { showSteamText.toggle() }
-        }
-        if showSteamText, let sp = item.steamPage { comparison(sp) }
-      }
-      .confirmationDialog("Replace the Steam page with workshop.txt?", isPresented: $confirmOverwrite) {
-        Button("Replace Steam Page", role: .destructive) { store.pushPage(item) }
-      } message: {
-        Text("The edits made on Steam will be lost.")
-      }
-    case .localEdited:
-      HStack {
-        Banner(color: .blue, symbol: "arrow.up.circle", text: "workshop.txt has page changes (\(diffNames)) that are not on Steam yet.")
-        Button("Send Page to Steam") { store.pushPage(item) }
-      }
-    default:
-      EmptyView()
-    }
-  }
-
-  var diffNames: String {
-    guard let sp = item.steamPage else { return "" }
-    return project.page.differences(from: sp).joined(separator: ", ")
-  }
-
-  var pageSyncText: String {
-    switch item.page {
-    case .steamEdited: return "The page was edited on Steam (\(diffNames)). workshop.txt still has the old text. The next upload would undo the Steam edit, so sync first."
-    case .bothEdited: return "The page was edited on Steam and in workshop.txt (\(diffNames)). Pick which one to keep."
-    default: return "The Steam page and workshop.txt differ (\(diffNames)). Pick which one to keep."
-    }
-  }
-
-  func comparison(_ sp: PageText) -> some View {
-    let local = project.page
-    return Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 8) {
-      GridRow {
-        Text("").frame(width: 80)
-        Text("workshop.txt").font(.headline)
-        Text("Steam").font(.headline)
-      }
-      row("Title", local.title, sp.title)
-      row("Visibility", local.visibility.label, sp.visibility.label)
-      row("Tags", local.tags.joined(separator: ", "), sp.tags.joined(separator: ", "))
-      row("Description", local.description, sp.description)
-    }
-    .padding(10)
-    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-  }
-
-  func row(_ name: String, _ a: String, _ b: String) -> some View {
-    let differs = PageText(title: a, description: "", tags: [], visibility: .public).normalized().title
-      != PageText(title: b, description: "", tags: [], visibility: .public).normalized().title
-    return GridRow {
-      Text(name).foregroundStyle(differs ? .orange : .secondary).frame(width: 80, alignment: .leading)
-      Text(a).textSelection(.enabled).font(name == "Description" ? .system(.caption, design: .monospaced) : .body)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      Text(b).textSelection(.enabled).font(name == "Description" ? .system(.caption, design: .monospaced) : .body)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 
@@ -287,14 +218,17 @@ struct ProjectDetail: View {
   var pageEditor: some View {
     GroupBox {
       VStack(alignment: .leading, spacing: 10) {
-        LabeledContent("Title") { TextField("Title", text: $draft.title) }
+        LabeledContent("Title") { TextField("Title", text: $item.draft.title) }
+        FieldSyncRow(item: item, field: .title)
         LabeledContent("Visibility") {
-          Picker("", selection: $draft.visibility) {
+          Picker("", selection: $item.draft.visibility) {
             ForEach(Visibility.allCases) { Text($0.label).tag($0) }
           }
           .labelsHidden().fixedSize()
         }
-        LabeledContent("Tags") { TagPicker(selected: $draft.tags, allowed: store.allowedTags) }
+        FieldSyncRow(item: item, field: .visibility)
+        LabeledContent("Tags") { TagPicker(selected: $item.draft.tags, allowed: store.allowedTags) }
+        FieldSyncRow(item: item, field: .tags)
         VStack(alignment: .leading, spacing: 4) {
           HStack {
             Text("Description (Steam BBCode)")
@@ -302,17 +236,18 @@ struct ProjectDetail: View {
             Toggle("Steam Preview", isOn: $showPreview).toggleStyle(.switch).controlSize(.small)
           }
           HStack(spacing: 10) {
-            TextEditor(text: $draft.description)
+            TextEditor(text: $item.draft.description)
               .font(.system(.body, design: .monospaced))
               .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
             if showPreview {
-              SteamPreview(title: draft.title, description: draft.description)
+              SteamPreview(title: item.draft.title, description: item.localIDLines?.appended(to: item.draft.description) ?? item.draft.description)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
             }
           }
           .frame(height: 440)
-          Text("The game adds the Workshop ID and Mod ID lines on upload. Don't type them here.")
+          if project.workshopID != nil { SyncBar(item: item).id("sync") }
+          Text("The Workshop ID and Mod ID lines are always added at the bottom when the page is sent, then checked on Steam. Don't type them here.")
             .font(.caption).foregroundStyle(.secondary)
         }
         HStack {
@@ -324,8 +259,8 @@ struct ProjectDetail: View {
               .help("Remove the Workshop ID / Mod ID lines that were copied into workshop.txt")
           }
           Spacer()
-          Button("Discard Changes") { draft = project.page }.disabled(!editing)
-          Button("Save to workshop.txt") { store.saveLocalPage(item, draft) }
+          Button("Discard Changes") { item.draft = project.page }.disabled(!editing)
+          Button("Save to workshop.txt") { store.saveLocalPage(item, item.draft) }
             .keyboardShortcut("s").disabled(!editing)
         }
       }
@@ -412,7 +347,7 @@ struct ProjectDetail: View {
           Label("Save your page edits to workshop.txt first.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
         }
         if uploadBlocked {
-          Label("Sync the page first (see above). Uploading now would overwrite the Steam page.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+          Label("Sync the page first with the buttons under the description. Uploading now would overwrite the Steam page.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
         }
         HStack {
           Spacer()
@@ -433,8 +368,15 @@ struct ProjectDetail: View {
     } message: {
       Text(project.workshopID == nil
         ? "Creates a new Workshop item as \(project.page.visibility.label.lowercased()) and uploads Contents, the preview and the page."
-        : "Uploads Contents, preview.png and the page from workshop.txt. Subscribers get the update.")
+        : "Uploads Contents, the preview and the page from workshop.txt. Subscribers get the update.\n\n" + uploadPageChanges)
     }
+  }
+
+  var uploadPageChanges: String {
+    guard let sp = item.steamPage else { return "Steam's page hasn't been checked yet, so page changes can't be listed." }
+    var lines = PageField.allCases.filter { !project.page.same($0, as: sp) }.map { "• \($0.rawValue): \(sp.changeSummary($0, to: project.page))" }
+    if let p = item.idProblem { lines.append("• ID lines will be fixed: \(p)") }
+    return lines.isEmpty ? "The page text and tags don't change." : "Page changes on Steam:\n" + lines.joined(separator: "\n")
   }
 
   var confirmTitle: String {

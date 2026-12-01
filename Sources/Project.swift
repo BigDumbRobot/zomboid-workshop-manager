@@ -82,6 +82,81 @@ func countIDBlocks(_ text: String) -> Int {
   text.components(separatedBy: "Workshop ID: ").count - 1
 }
 
+/// The lines that must end every Workshop description, in the game's format
+/// (SteamWorkshopItem.getSubmitDescription).
+struct IDLines: Equatable {
+  var workshopID: String
+  var modIDs: [String]
+  var mapFolders: [String]
+
+  /// Steam's description limit is 8000 bytes including the terminator.
+  static let maxBytes = 7999
+
+  var text: String {
+    (["Workshop ID: \(workshopID)"] + modIDs.map { "Mod ID: \($0)" } + mapFolders.map { "Map Folder: \($0)" })
+      .joined(separator: "\n")
+  }
+
+  /// `body` with exactly one copy of this item's lines, at the bottom.
+  func appended(to body: String) -> String {
+    let b = Self.removeOwn(from: body, workshopID: workshopID)
+    return b.isEmpty ? text : b + "\n\n" + text
+  }
+
+  /// Steam's own text with only its ID lines corrected.
+  func repaired(_ steamText: String) -> String { appended(to: Self.body(of: steamText, workshopID: workshopID)) }
+
+  /// What is wrong with the ID lines in Steam's description; nil when they are right.
+  func problem(in steamText: String) -> String? {
+    let s = Self.trimEnd(steamText.replacingOccurrences(of: "\r\n", with: "\n"))
+    let own = Self.ownBlocks(in: s, workshopID: workshopID)
+    if own.count > 1 { return "The Workshop ID lines appear \(own.count) times." }
+    if own.isEmpty {
+      return Self.body(of: s, workshopID: workshopID) == s
+        ? "The Workshop ID and Mod ID lines are missing."
+        : "The ID lines have the wrong Workshop ID."
+    }
+    guard own[0].upperBound == s.endIndex else { return "The ID lines are not at the bottom." }
+    let found = s[own[0]].split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
+    if found != text { return "The Mod ID or Map Folder lines are wrong." }
+    if own[0].lowerBound != s.startIndex, !s[..<own[0].lowerBound].hasSuffix("\n\n") {
+      return "There is no blank line above the ID lines."
+    }
+    return nil
+  }
+
+  /// A description without this item's ID lines. Another item's lines (a
+  /// required mod, say) are kept, unless they sit where this item's should be.
+  static func body(of text: String, workshopID: String) -> String {
+    let s = trimEnd(text.replacingOccurrences(of: "\r\n", with: "\n"))
+    if !ownBlocks(in: s, workshopID: workshopID).isEmpty { return removeOwn(from: s, workshopID: workshopID) }
+    let pattern = "(?:\\n\\n|^)Workshop ID:[^\\n]*(?:\\nMod ID:[^\\n]*)*(?:\\nMap Folder:[^\\n]*)*$"
+    guard let r = s.range(of: pattern, options: .regularExpression) else { return s }
+    return trimEnd(String(s[..<r.lowerBound]))
+  }
+
+  /// Removes every copy of this item's own ID lines, wherever it is.
+  static func removeOwn(from text: String, workshopID: String) -> String {
+    var s = text.replacingOccurrences(of: "\r\n", with: "\n")
+    while let r = ownBlocks(in: s, workshopID: workshopID).last {
+      let before = trimEnd(String(s[..<r.lowerBound]))
+      let after = String(s[r.upperBound...]).replacingOccurrences(of: "^\\n+", with: "", options: .regularExpression)
+      s = before.isEmpty ? after : after.isEmpty ? before : before + "\n\n" + after
+    }
+    return trimEnd(s)
+  }
+
+  private static func ownBlocks(in s: String, workshopID: String) -> [Range<String.Index>] {
+    let pattern = "(?m)^Workshop ID:[ \\t]*\(workshopID)[ \\t]*$(?:\\nMod ID:[^\\n]*)*(?:\\nMap Folder:[^\\n]*)*"
+    guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+    return re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { Range($0.range, in: s) }
+  }
+
+  private static func trimEnd(_ s: String) -> String {
+    s.replacingOccurrences(of: "\\s+\\z", with: "", options: .regularExpression)
+  }
+}
+
 struct CheckResult {
   var errors: [String] = []
   var warnings: [String] = []
@@ -168,9 +243,11 @@ final class Project: Identifiable {
   /// Same format as SteamWorkshopItem.writeWorkshopTxt.
   func write(page newPage: PageText, id newID: String? = nil) throws {
     let id = newID ?? workshopID ?? ""
+    // The ID lines are added when the page is sent, so they never belong in workshop.txt.
+    let description = id.isEmpty ? newPage.description : IDLines.removeOwn(from: newPage.description, workshopID: id)
     try backupWorkshopTxt()
     var lines = ["version=1", "id=\(id)", "title=\(newPage.title)"]
-    for line in newPage.description.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+    for line in description.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
       lines.append("description=\(line)")
     }
     lines.append("tags=" + newPage.tags.joined(separator: ";"))
@@ -192,15 +269,30 @@ final class Project: Identifiable {
     try fm.copyItem(at: workshopTxt, to: dir.appendingPathComponent("workshop-\(f.string(from: Date())).txt"))
   }
 
-  /// Description as the game submits it (SteamWorkshopItem.getSubmitDescription).
-  func submitDescription(_ check: CheckResult) -> String {
-    guard let wid = workshopID else { return page.description }
-    var s = page.description
-    if !s.isEmpty { s += "\n\n" }
-    s += "Workshop ID: \(wid)"
-    for m in check.modIDs { s += "\nMod ID: \(m)" }
-    for m in check.mapFolders { s += "\nMap Folder: \(m)" }
-    return s
+  /// The ID lines for the files in `root` (a Contents folder, or Steam's copy of one).
+  /// Same folders as the game's check below.
+  static func idLines(workshopID: String, root: URL) -> IDLines {
+    let fm = FileManager.default
+    func folders(_ u: URL) -> [URL] {
+      ((try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
+        .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+    var out = IDLines(workshopID: workshopID, modIDs: [], mapFolders: [])
+    for sub in folders(root.appendingPathComponent("mods")).flatMap(folders) {
+      let name = sub.lastPathComponent
+      guard name == "common" || name.range(of: "^\\d+(\\.\\d+)*$", options: .regularExpression) != nil else { continue }
+      if let text = try? String(contentsOf: sub.appendingPathComponent("mod.info"), encoding: .utf8),
+         let line = text.components(separatedBy: .newlines).first(where: { $0.hasPrefix("id=") }) {
+        let id = line.dropFirst(3).trimmingCharacters(in: .whitespaces)
+        if !id.isEmpty, !out.modIDs.contains(id) { out.modIDs.append(id) }
+      }
+      for map in folders(sub.appendingPathComponent("media/maps"))
+      where fm.fileExists(atPath: map.appendingPathComponent("map.info").path) && !out.mapFolders.contains(map.lastPathComponent) {
+        out.mapFolders.append(map.lastPathComponent)
+      }
+    }
+    return out
   }
 
   // MARK: the game's upload checks (SteamWorkshopItem.validateContents)

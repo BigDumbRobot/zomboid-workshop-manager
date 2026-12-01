@@ -32,20 +32,107 @@ final class ItemState: ObservableObject, Identifiable {
   @Published var busy: String?
   @Published var message: String?
   @Published var error: String?
-  /// Unsaved page edits, kept here so they survive switching to another mod.
-  var draft: PageText?
+  /// The page as shown in the editor, with any unsaved edits. Kept here so
+  /// edits survive switching mods, refreshes and other actions.
+  @Published var draft: PageText
+  /// The saved page `draft` was last matched to.
+  private var draftBase: PageText
+  /// The page as of the last sync.
+  @Published var base: PageText?
+  /// The sync being reviewed or run, shown in a sheet.
+  @Published var plan: SyncPlan?
+  @Published var stage: SyncStage = .review
+  /// The last sync's result, shown under the sync buttons.
+  @Published var lastSync: String?
 
-  init(project: Project) { self.project = project }
+  init(project: Project) {
+    self.project = project
+    draft = project.page
+    draftBase = project.page
+  }
+
+  var unsaved: [PageField] { PageField.allCases.filter { !draft.identical($0, to: project.page) } }
+
+  /// Takes changes made to workshop.txt, but only in fields without unsaved edits.
+  func rebaseDraft() {
+    guard draftBase != project.page else { return }
+    var d = draft
+    for f in PageField.allCases where draft.identical(f, to: draftBase) { d.copy(f, from: project.page) }
+    draftBase = project.page
+    if d != draft { draft = d }
+  }
+
+  /// After saving these fields, the editor shows exactly what was saved.
+  func acceptSaved(_ fields: [PageField]) {
+    var d = draft
+    for f in fields { d.copy(f, from: project.page) }
+    draft = d
+    rebaseDraft()
+  }
+
+  /// How each field in the editor (unsaved edits included) compares with Steam.
+  /// Empty until Steam has been checked.
+  var states: [PageField: FieldState] {
+    guard project.workshopID != nil, let sp = steamPage else { return [:] }
+    return fieldStates(local: draft, steam: sp, base: base)
+  }
+
+  func fields(_ matching: (FieldState) -> Bool) -> [PageField] {
+    let s = states
+    return PageField.allCases.filter { f in s[f].map(matching) ?? false }
+  }
+
+  /// Everything out of sync, one line each.
+  var syncNotes: [String] {
+    func names(_ state: FieldState) -> String? {
+      let f = fields { $0 == state }
+      return f.isEmpty ? nil : "\(state.label): \(f.map(\.rawValue).joined(separator: ", "))"
+    }
+    return [FieldState.both, .unknown, .steam, .here].compactMap(names) + (idProblem.map { ["Steam ID lines: \($0)"] } ?? [])
+  }
+
+  /// The Steam page exactly as Steam returned it.
+  var steamRaw: PageText? {
+    guard let s = steam, s.result == 1 else { return nil }
+    return PageText(title: s.title, description: s.description, tags: s.tags, visibility: Visibility(rawValue: s.visibility) ?? .public)
+  }
 
   var steamPage: PageText? {
-    guard let s = steam else { return nil }
+    // A page Steam could not read is not an empty page.
+    guard let s = steam, s.result == 1 else { return nil }
     return PageText(
-      title: s.title, description: stripIDBlocks(s.description), tags: s.tags,
+      title: s.title, description: IDLines.body(of: s.description, workshopID: s.id), tags: s.tags,
       visibility: Visibility(rawValue: s.visibility) ?? .public)
   }
 
+  /// The ID lines for the local files, as an upload sends them.
+  var localIDLines: IDLines? {
+    project.workshopID.map { IDLines(workshopID: $0, modIDs: check.modIDs, mapFolders: check.mapFolders) }
+  }
+
+  /// The ID lines for the files players have now. They come from Steam's copy
+  /// when it is current, so a mod.info change that is not uploaded yet is never
+  /// put on the page early.
+  var publishedIDLines: IDLines? {
+    guard let wid = project.workshopID else { return nil }
+    if let s = steam, let folder = s.installedFolder, (s.installedTime ?? 0) >= s.timeUpdated {
+      let lines = Project.idLines(workshopID: wid, root: URL(fileURLWithPath: folder))
+      if !lines.modIDs.isEmpty { return lines }
+    }
+    return localIDLines
+  }
+
+  /// What is wrong with the ID lines on the Steam page. Kept apart from the
+  /// page comparison, which ignores those lines.
+  @Published var idProblem: String?
+
+  func updateIDProblem() {
+    guard let s = steam, s.result == 1, let lines = publishedIDLines else { idProblem = nil; return }
+    idProblem = lines.problem(in: s.description)
+  }
+
   var needsAttention: Bool {
-    if page.needsAttention || !check.errors.isEmpty { return true }
+    if !syncNotes.isEmpty || page.needsAttention || !check.errors.isEmpty { return true }
     if case .differs = content { return true }
     return false
   }
@@ -133,17 +220,24 @@ final class Store: ObservableObject {
   }
 
   func updatePageSync(_ item: ItemState) {
+    item.rebaseDraft()
+    item.updateIDProblem()
     guard let wid = item.project.workshopID else { item.page = .notPublished; return }
     guard let steamPage = item.steamPage else { item.page = .unknown; return }
     let local = item.project.page
-    if local.same(as: steamPage) {
-      item.page = .inSync
-      if baseline(wid) == nil || !(baseline(wid)!.same(as: local)) { setBaseline(wid, local) }
-      return
-    }
-    guard let base = baseline(wid) else { item.page = .differs; return }
-    let localChanged = !local.same(as: base), steamChanged = !steamPage.same(as: base)
-    item.page = localChanged && steamChanged ? .bothEdited : steamChanged ? .steamEdited : .localEdited
+    // Fields that match become the new starting point for spotting later edits.
+    let old = baseline(wid)
+    var base = old
+    if base == nil, local.same(as: steamPage) { base = local.normalized() }
+    for f in PageField.allCases where local.same(f, as: steamPage) { base?.copy(f, from: local.normalized()) }
+    if let base, base != old { setBaseline(wid, base) }
+    item.base = base
+    let states = Set(fieldStates(local: local, steam: steamPage, base: base).values).subtracting([.same])
+    if states.isEmpty { item.page = .inSync }
+    else if states.contains(.unknown) { item.page = .differs }
+    else if states == [.steam] { item.page = .steamEdited }
+    else if states == [.here] { item.page = .localEdited }
+    else { item.page = .bothEdited }
   }
 
   func updateContentSync(_ item: ItemState) {
@@ -228,6 +322,7 @@ final class Store: ObservableObject {
       globalError = nil
       lastRefresh = Date()
       notifySteamEdits()
+      notifyIDProblems()
     } catch {
       globalError = "\(error)"
     }
@@ -247,6 +342,25 @@ final class Store: ObservableObject {
       content.body = "\(sp.title): the Steam page no longer matches workshop.txt. Open Zomboid Workshop Manager to sync it."
       content.userInfo = ["workshopID": wid]
       UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "page-\(wid)", content: content, trigger: nil))
+    }
+    saveJSON(notified, notifiedFile)
+  }
+
+  /// One notification per problem with a page's ID lines; a problem that comes
+  /// back after being fixed notifies again.
+  private func notifyIDProblems() {
+    var notified = loadJSON(notifiedFile, as: [String: String].self) ?? [:]
+    for item in items {
+      guard let wid = item.project.workshopID, item.steam?.result == 1 else { continue }
+      let key = "ids-\(wid)"
+      guard let problem = item.idProblem else { notified[key] = nil; continue }
+      if notified[key] == problem || item.busy != nil { continue }
+      notified[key] = problem
+      let content = UNMutableNotificationContent()
+      content.title = "Workshop ID lines need fixing"
+      content.body = "\(item.project.page.title): \(problem) Open Zomboid Workshop Manager to fix them."
+      content.userInfo = ["workshopID": wid]
+      UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
     }
     saveJSON(notified, notifiedFile)
   }
@@ -278,47 +392,228 @@ final class Store: ObservableObject {
     { text in Task { @MainActor in item.busy = text } }
   }
 
-  /// Steam page → workshop.txt.
-  func pullPage(_ item: ItemState) {
-    guard let sp = item.steamPage, let wid = item.project.workshopID else { return }
-    run(item, "Saving Steam's page to workshop.txt") {
-      try item.project.write(page: sp)
-      self.setBaseline(wid, sp)
-      return "workshop.txt now matches the Steam page."
+  // MARK: ID lines
+
+  /// `body` with the ID lines at the bottom, or an error if that can't be sent safely.
+  private func withIDLines(_ text: String, _ lines: IDLines?, _ item: ItemState, repair: Bool = false) throws -> String {
+    guard let lines else { throw HelperFailure(description: "This project has no Workshop ID yet.") }
+    // A project whose mod.info can't be read would lose its Mod ID lines.
+    if lines.modIDs.isEmpty, !item.check.errors.isEmpty {
+      throw HelperFailure(description: "No Mod ID was found, so the page was not changed. Fix the errors under Checks first.")
+    }
+    let out = repair ? lines.repaired(text) : lines.appended(to: text)
+    if out.utf8.count > IDLines.maxBytes {
+      throw HelperFailure(description: "The description is \(out.utf8.count - IDLines.maxBytes) bytes too long with the ID lines. Steam could cut them off, so nothing was sent. Shorten it first.")
+    }
+    return out
+  }
+
+  /// Reads one item from Steam now.
+  private func fetchSteam(_ item: ItemState) async throws {
+    guard let wid = item.project.workshopID else { return }
+    let data = try JSONSerialization.data(withJSONObject: try await helper(["query", wid]))
+    guard let s = try JSONDecoder().decode([SteamItem].self, from: data).first(where: { $0.id == wid }), s.result == 1 else {
+      throw HelperFailure(description: "Steam could not read item \(wid).")
+    }
+    item.steam = s
+    updatePageSync(item)
+  }
+
+  /// Reads the page back after a change. Returns what is still wrong. Steam can
+  /// return the old page for a few seconds, so it looks up to three times.
+  private func verifySteam(_ item: ItemState, _ fields: [PageField], sent: PageText) async -> String? {
+    item.busy = "Confirming the change on Steam"
+    var problem = ""
+    for attempt in 1...3 {
+      if attempt > 1 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+      do { try await fetchSteam(item) } catch {
+        problem = "Steam could not be read: \(error)"
+        continue
+      }
+      let wrong = fields.filter { f in !(item.steamPage?.same(f, as: sent) ?? false) }.map(\.rawValue)
+      problem = wrong.isEmpty ? "" : "Steam does not show the new \(wrong.joined(separator: ", ").lowercased()) yet."
+      if let p = item.idProblem { problem += (problem.isEmpty ? "" : " ") + p }
+      if problem.isEmpty { return nil }
+    }
+    return problem
+  }
+
+  // MARK: page sync (review, confirm, verify)
+
+  private func makePlan(_ item: ItemState, _ direction: SyncDirection, only: PageField?) -> SyncPlan? {
+    guard let sp = item.steamPage, let raw = item.steamRaw else { return nil }
+    return SyncPlan.make(
+      direction, only: only, saved: item.project.page, draft: item.draft, steam: sp, steamRaw: raw,
+      base: item.base, idProblem: item.idProblem, idLines: item.publishedIDLines?.text ?? "")
+  }
+
+  /// Reads Steam and workshop.txt again, then opens the review sheet. Changes nothing.
+  func reviewSync(_ item: ItemState, _ direction: SyncDirection, only: PageField? = nil) {
+    run(item, "Getting the latest page from Steam") {
+      self.reloadLocal(item)
+      do { try await self.fetchSteam(item) } catch {
+        item.plan = nil  // so the error isn't hidden behind the sheet
+        throw error
+      }
+      guard var plan = self.makePlan(item, direction, only: only) else {
+        item.plan = nil
+        throw HelperFailure(description: "Steam's page could not be read. Nothing was changed.")
+      }
+      if plan.changes.isEmpty { plan.direction = .fixIDs }
+      if plan.changes.isEmpty && plan.idProblem == nil {
+        item.plan = nil
+        item.lastSync = "Checked at \(Self.time()): everything is already in sync."
+      } else {
+        item.stage = .review
+        item.plan = plan
+      }
+      return nil
     }
   }
 
-  /// Steam page → workshop.txt for every project whose page differs.
-  func pullAllPages() {
-    for item in items where [.steamEdited, .bothEdited, .differs].contains(item.page) { pullPage(item) }
+  func confirmSync(_ item: ItemState, _ plan: SyncPlan, _ fields: Set<PageField>) {
+    guard item.busy == nil else { return }
+    item.stage = .working
+    run(item, "Checking that nothing changed since the review") {
+      do {
+        let result = try await self.perform(item, plan, PageField.allCases.filter(fields.contains))
+        item.lastSync = result
+        item.stage = .done(result)
+      } catch {
+        item.lastSync = "Failed or not confirmed at \(Self.time()): \(error)"
+        item.stage = .failed("\(error)")
+      }
+      return nil
+    }
   }
 
-  /// workshop.txt → Steam page (text only, files untouched).
-  func pushPage(_ item: ItemState) {
-    guard let wid = item.project.workshopID else { return }
-    run(item, "Updating the Steam page") {
-      let p = item.project.page
-      let update = Steam.Update(
-        id: wid, title: p.title, description: item.project.submitDescription(item.check),
-        visibility: p.visibility.rawValue, tags: p.tags, contentFolder: nil, previewFile: nil, changeNote: "")
-      let raw = try await self.helper(["submit"], input: try JSONEncoder().encode(update), progress: self.progressSetter(item))
-      self.setBaseline(wid, p)
-      await self.refreshSteam()
-      return self.legalNote(raw) ?? "The Steam page now matches workshop.txt."
+  private static func time() -> String { Date().formatted(date: .omitted, time: .shortened) }
+
+  /// Runs a reviewed plan for the chosen fields. Returns what was done and
+  /// confirmed; throws with what did and didn't happen otherwise.
+  func perform(_ item: ItemState, _ plan: SyncPlan, _ fields: [PageField]) async throws -> String {
+    guard let wid = item.project.workshopID else { throw HelperFailure(description: "This project has no Workshop ID yet.") }
+    item.project.reload()
+    item.check = item.project.check(allowedTags: allowedTags)
+    // Compare before rebasing, so a file edit can't slip into the editor unnoticed.
+    let localUnchanged = item.project.page == plan.saved && item.draft == plan.draft
+    try await fetchSteam(item)
+    guard localUnchanged, item.steamRaw == plan.steamRaw, item.idProblem == plan.idProblem,
+          item.publishedIDLines?.text ?? "" == plan.idLines, let steamPage = item.steamPage else {
+      throw HelperFailure(description: "Something changed after you opened this review, so nothing was changed. Review it again.")
+    }
+    let done = plan.changes.filter { fields.contains($0.field) }.map { "\($0.field.rawValue): \($0.summary)" }
+    var update = Steam.Update(id: wid, changeNote: "")
+    var target = item.project.page
+    for f in fields { target.copy(f, from: plan.direction == .toLocal ? steamPage : plan.draft) }
+
+    // Build and check everything for Steam before saving anything here.
+    if plan.direction == .toSteam {
+      if fields.contains(.title) {
+        guard !target.title.trimmingCharacters(in: .whitespaces).isEmpty else { throw HelperFailure(description: "The title is empty. Nothing was changed.") }
+        update.title = target.title
+      }
+      if fields.contains(.visibility) { update.visibility = target.visibility.rawValue }
+      if fields.contains(.tags) { update.tags = target.tags }
+      if fields.contains(.description) { update.description = try withIDLines(target.description, item.publishedIDLines, item) }
+    }
+    var idError: String?
+    if update.description == nil, plan.idProblem != nil {
+      do { update.description = try withIDLines(plan.steamRaw.description, item.publishedIDLines, item, repair: true) } catch {
+        // A pull can still go ahead; anything else must not leave the lines wrong.
+        guard plan.direction == .toLocal else { throw error }
+        idError = "\(error)"
+      }
+    }
+
+    // workshop.txt first, so Steam never has text that exists nowhere else.
+    var savedNote = ""
+    if plan.direction != .fixIDs, target != item.project.page {
+      item.busy = "Saving workshop.txt"
+      try item.project.write(page: target)
+      let wrong = fields.filter { !item.project.page.same($0, as: target) }.map(\.rawValue)
+      item.acceptSaved(fields)
+      guard wrong.isEmpty else {
+        throw HelperFailure(description: "workshop.txt was saved, but these don't match when read back: \(wrong.joined(separator: ", ")). Steam was not changed. The old file is backed up.")
+      }
+      savedNote = "workshop.txt was saved. "
+    } else if plan.direction == .toLocal {
+      item.acceptSaved(fields)
+    }
+    updatePageSync(item)
+    if let idError { throw HelperFailure(description: savedNote + "The ID lines on Steam were not fixed: \(idError)") }
+
+    var legal: String?
+    if update.title != nil || update.description != nil || update.tags != nil || update.visibility != nil {
+      item.busy = "Sending the change to Steam"
+      do {
+        legal = legalNote(try await helper(["submit"], input: try JSONEncoder().encode(update), progress: progressSetter(item)))
+      } catch {
+        throw HelperFailure(description: savedNote + "Steam did not confirm the update: \(error)")
+      }
+      if let p = await verifySteam(item, plan.direction == .toSteam ? fields : [], sent: item.project.page) {
+        throw HelperFailure(description: savedNote + "Steam accepted the update, but it could not be confirmed. \(p) Check Steam again in a minute.")
+      }
+    }
+    var lines = [plan.direction == .toLocal
+      ? "workshop.txt updated from Steam and confirmed at \(Self.time())."
+      : "Steam updated and confirmed at \(Self.time())."]
+    lines += done.map { "• " + $0 }
+    if plan.idProblem != nil { lines.append("• Steam ID lines: fixed") }
+    if let legal { lines.append(legal) }
+    return lines.joined(separator: "\n")
+  }
+
+  /// Projects "Use Steam's Page for All" can update without losing unsaved edits.
+  var pullable: [ItemState] {
+    items.filter { [.steamEdited, .bothEdited, .differs].contains($0.page) && $0.unsaved.isEmpty && $0.busy == nil }
+  }
+
+  /// What "Use Steam's Page for All" would change in one project.
+  func pullSummary(_ item: ItemState) -> String {
+    let changes = makePlan(item, .toLocal, only: nil)?.changes ?? []
+    return (["\(item.project.page.title):"] + changes.map { "• \($0.field.rawValue): \($0.summary)" + ($0.warning.map { " (\($0))" } ?? "") }
+      + (item.idProblem == nil ? [] : ["• Steam ID lines will be fixed"])).joined(separator: "\n")
+  }
+
+  /// The plans for "Use Steam's Page for All", made when its confirmation opens.
+  func pullAllPlans() -> [String: SyncPlan] {
+    Dictionary(uniqueKeysWithValues: pullable.compactMap { i in makePlan(i, .toLocal, only: nil).map { (i.id, $0) } })
+  }
+
+  func pullAllPages(_ plans: [String: SyncPlan]) {
+    for item in items {
+      guard let plan = plans[item.id] else { continue }
+      run(item, "Updating workshop.txt from Steam") {
+        let result = try await self.perform(item, plan, plan.changes.map(\.field))
+        item.lastSync = result
+        return result
+      }
     }
   }
 
   /// Full upload, the same calls as the game's uploader.
   func upload(_ item: ItemState, note: String) {
     guard item.project.workshopID != nil else { publish(item, note: note); return }
-    run(item, "Uploading") {
-      try await self.submitAll(item, note: note)
+    let reviewed = item.steamRaw, saved = item.project.page
+    run(item, "Checking the Steam page before uploading") {
+      // The upload sends the whole page, so it must be the one that was confirmed.
+      self.reloadLocal(item)
+      let localSame = item.project.page == saved
+      try await self.fetchSteam(item)
+      guard localSame, item.steamRaw == reviewed, ![.steamEdited, .bothEdited, .differs].contains(item.page) else {
+        throw HelperFailure(description: "The page changed after you confirmed, so nothing was uploaded. Check the sync buttons under the description, then upload again.")
+      }
+      return try await self.submitAll(item, note: note)
     }
   }
 
   /// Creates a new Workshop item, writes its id into workshop.txt, then uploads.
   func publish(_ item: ItemState, note: String) {
     run(item, "Creating the Workshop item") {
+      // Check the length before creating anything, with an id as long as a real one.
+      _ = try self.withIDLines(item.project.page.description,
+        IDLines(workshopID: "0000000000", modIDs: item.check.modIDs, mapFolders: item.check.mapFolders), item)
       let raw = try await self.helper(["create"])
       guard let dict = raw as? [String: Any], let newID = dict["id"] as? String else {
         throw HelperFailure(description: "Steam did not return the new item's id.")
@@ -334,6 +629,8 @@ final class Store: ObservableObject {
   private func submitAll(_ item: ItemState, note: String) async throws -> String? {
     guard let wid = item.project.workshopID else { return nil }
     let p = item.project.page
+    let description = try withIDLines(p.description, item.localIDLines, item)
+    let changes = item.steamPage.map { sp in PageField.allCases.filter { !p.same($0, as: sp) }.map { "• \($0.rawValue): \(sp.changeSummary($0, to: p))" } } ?? []
     // Upload a copy of Contents without the excluded files.
     item.busy = "Preparing files"
     let staging = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -342,18 +639,25 @@ final class Store: ObservableObject {
     try files.stage(at: staging)
     defer { try? FileManager.default.removeItem(at: staging.deletingLastPathComponent()) }
     let update = Steam.Update(
-      id: wid, title: p.title, description: item.project.submitDescription(item.check),
+      id: wid, title: p.title, description: description,
       visibility: (p.title == "Mod Template" ? Visibility.private : p.visibility).rawValue, tags: p.tags,
       contentFolder: staging.path, previewFile: item.project.preview.path, changeNote: note)
     let raw = try await helper(["submit"], input: try JSONEncoder().encode(update), progress: progressSetter(item))
-    setBaseline(wid, p)
     // Lets Zomboid Server Monitor (or anything else listening) react right away.
     DistributedNotificationCenter.default().postNotificationName(
       .init("io.github.lilpzmods.zomboid-workshop.uploaded"), object: wid, userInfo: nil, deliverImmediately: true)
     item.busy = "Downloading the new upload to compare"
     _ = try? await helper(["download", wid], progress: progressSetter(item))
     await refreshSteam()
-    return legalNote(raw) ?? "Uploaded."
+    var sent = p
+    if p.title == "Mod Template" { sent.visibility = .private }
+    if let problem = await verifySteam(item, PageField.allCases, sent: sent) {
+      item.error = "The upload finished, but the page could not be confirmed. \(problem)"
+      return legalNote(raw)
+    }
+    let result = (["Uploaded. The page and ID lines were confirmed on Steam at \(Self.time())."] + changes).joined(separator: "\n")
+    item.lastSync = result
+    return [result, legalNote(raw)].compactMap { $0 }.joined(separator: "\n")
   }
 
   /// Downloads the latest upload into Steam's Workshop folder so files can be compared.
@@ -366,17 +670,25 @@ final class Store: ObservableObject {
     }
   }
 
-  func saveLocalPage(_ item: ItemState, _ page: PageText) {
+  /// Saves to workshop.txt only. `accept`: fields the editor takes back from the saved file.
+  func saveLocalPage(_ item: ItemState, _ page: PageText, accept: [PageField] = PageField.allCases) {
     run(item, "Saving workshop.txt") {
       try item.project.write(page: page)
-      return "Saved workshop.txt."
+      item.acceptSaved(accept)
+      guard item.project.workshopID != nil else { return "Saved workshop.txt." }
+      // Saving does not touch Steam, but compare now so anything out of sync shows up.
+      do { try await self.fetchSteam(item) } catch {
+        return "Saved workshop.txt. Steam could not be checked: \(error)"
+      }
+      let notes = item.syncNotes
+      return notes.isEmpty ? "Saved workshop.txt. It matches Steam." : "Saved workshop.txt. Not in sync with Steam:\n" + notes.joined(separator: "\n")
     }
   }
 
   func cleanDescription(_ item: ItemState) {
     var p = item.project.page
     p.description = stripIDBlocks(p.description)
-    saveLocalPage(item, p)
+    saveLocalPage(item, p, accept: [])
   }
 
   /// Whether an image meets the game's preview rules (square 256/512 PNG, at most 1,024,000 bytes).
