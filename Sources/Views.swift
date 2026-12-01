@@ -57,6 +57,8 @@ struct ContentView: View {
           .help("Check every project against Steam now")
       }
     }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in store.recheckSelected() }
+    .onChange(of: store.selection) { store.recheckSelected() }
     .onOpenURL { url in
       // zomboid-workshop-manager://item/<workshop id>  or  zomboid-workshop-manager://gif-maker
       if url.host == "item", let wid = url.pathComponents.dropFirst().first { store.select(workshopID: wid) }
@@ -104,7 +106,8 @@ struct ProjectRow: View {
     var lines = item.check.errors.isEmpty ? [] : ["Fails the game's upload checks"]
     lines += item.syncNotes
     if !item.unsaved.isEmpty { lines.append("Unsaved edits: " + item.unsaved.map(\.rawValue).joined(separator: ", ")) }
-    if case .differs(let d) = item.content { lines.append("\(d.count) file\(d.count == 1 ? "" : "s") not uploaded") }
+    let changed = item.changedFiles.count
+    if changed > 0 { lines.append("\(changed) file\(changed == 1 ? "" : "s") not uploaded") }
     if lines.isEmpty { return item.page == .unknown ? "Not checked yet" : "Up to date" }
     return lines.joined(separator: "\n")
   }
@@ -131,11 +134,16 @@ struct Banner: View {
   var color: Color
   var symbol: String
   var text: String
+  var dismiss: (() -> Void)?
   var body: some View {
     HStack(alignment: .top, spacing: 8) {
       Image(systemName: symbol).foregroundStyle(color)
       Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
+      if let dismiss {
+        Button(action: dismiss) { Image(systemName: "xmark") }
+          .buttonStyle(.plain).foregroundStyle(.secondary).help("Dismiss").accessibilityLabel("Dismiss")
+      }
     }
     .padding(10)
     .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
@@ -146,22 +154,18 @@ struct ProjectDetail: View {
   @EnvironmentObject var store: Store
   @Environment(\.openWindow) private var openWindow
   @ObservedObject var item: ItemState
-  @State private var changeNote = ""
-  @State private var confirmUpload = false
   @AppStorage("showPreview") private var showPreview = true
 
   var project: Project { item.project }
   var editing: Bool { !item.unsaved.isEmpty }
-  var uploadBlocked: Bool { [.steamEdited, .bothEdited, .differs].contains(item.page) }
 
   var body: some View {
+    VStack(spacing: 0) {
+    topBar
+    Divider()
     ScrollViewReader { scroller in
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        header
-        if let b = item.busy { Banner(color: .blue, symbol: "arrow.triangle.2.circlepath", text: b) }
-        if let e = item.error { Banner(color: .red, symbol: "exclamationmark.octagon", text: e) }
-        if let m = item.message { Banner(color: .green, symbol: "checkmark.circle", text: m) }
         if !item.syncNotes.isEmpty {
           HStack {
             Banner(color: .orange, symbol: "arrow.left.arrow.right", text: "Not in sync with Steam\n" + item.syncNotes.joined(separator: "\n"))
@@ -174,12 +178,14 @@ struct ProjectDetail: View {
         pageEditor
         checks
         files
-        uploadBox
+        changeNotes
       }
       .padding(20)
       .frame(maxWidth: 1400, alignment: .leading)
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
     .disabled(item.busy != nil)
+    }
     }
     // Outside .disabled, so the sheet's buttons keep working.
     .sheet(item: $item.plan) { plan in
@@ -187,7 +193,24 @@ struct ProjectDetail: View {
     }
   }
 
-  // MARK: header
+  // MARK: top bar (stays in place while the rest scrolls)
+
+  /// Progress and results are here too, so they show wherever you have scrolled to.
+  var topBar: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      header.disabled(item.busy != nil)
+      if let b = item.busy { Banner(color: .blue, symbol: "arrow.triangle.2.circlepath", text: b) }
+      if let e = item.error { Banner(color: .red, symbol: "exclamationmark.octagon", text: e) { item.error = nil } }
+      if let m = item.message { Banner(color: .green, symbol: "checkmark.circle", text: m) { item.message = nil } }
+    }
+    .padding(.horizontal, 20).padding(.vertical, 14)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(.bar)
+    // On its own view, because the sync sheet is on the outer one.
+    .sheet(item: $item.upload) { review in
+      UploadSheet(item: item, review: review).environmentObject(store).id(review.id)
+    }
+  }
 
   var header: some View {
     HStack(alignment: .top, spacing: 16) {
@@ -198,19 +221,35 @@ struct ProjectDetail: View {
         if let wid = project.workshopID {
           Text("Workshop ID \(wid) · \(project.page.visibility.label)").font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
         }
-        HStack {
-          Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([project.workshopTxt]) }
-          if let wid = project.workshopID {
-            Button("Open on Steam") {
-              NSWorkspace.shared.open(URL(string: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(wid)")!)
-            }
+        ViewThatFits(in: .horizontal) {
+          HStack { fileButtons; previewButtons }
+          VStack(alignment: .leading, spacing: 6) {
+            HStack { fileButtons }
+            HStack { previewButtons }
           }
-          Button("Reload") { store.reloadLocal(item) }
-            .help("Read workshop.txt and Contents again. Unsaved edits are kept.")
         }
         .controlSize(.small)
       }
+      Spacer(minLength: 0)
+      UploadButton(item: item).fixedSize()
     }
+  }
+
+  @ViewBuilder var fileButtons: some View {
+    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([project.workshopTxt]) }
+    if let wid = project.workshopID {
+      Button("Open on Steam") {
+        NSWorkspace.shared.open(URL(string: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(wid)")!)
+      }
+    }
+    Button("Reload") { store.reloadLocal(item) }
+      .help("Read workshop.txt and Contents again. Unsaved edits are kept.")
+  }
+
+  @ViewBuilder var previewButtons: some View {
+    Button("Choose Preview Image…") { pickPreview() }
+    Button("Make Preview GIF…") { store.gifTarget = item.id; openWindow(id: "gif-maker") }
+      .help("Build an animated preview from Project Zomboid's characters, clothes and animations")
   }
 
   // MARK: page editor
@@ -251,9 +290,6 @@ struct ProjectDetail: View {
             .font(.caption).foregroundStyle(.secondary)
         }
         HStack {
-          Button("Choose Preview Image…") { pickPreview() }
-          Button("Make Preview GIF…") { store.gifTarget = item.id; openWindow(id: "gif-maker") }
-            .help("Build an animated preview from Project Zomboid's characters, clothes and animations")
           if countIDBlocks(project.page.description) > 0 {
             Button("Clean Description") { store.cleanDescription(item) }
               .help("Remove the Workshop ID / Mod ID lines that were copied into workshop.txt")
@@ -287,7 +323,7 @@ struct ProjectDetail: View {
         if item.check.errors.isEmpty {
           Label("Passes the game's upload checks", systemImage: "checkmark.seal").foregroundStyle(.green)
         }
-        ForEach(item.check.errors, id: \.self) { Label($0, systemImage: "xmark.octagon").foregroundStyle(.red) }
+        ForEach(item.check.errors, id: \.self) { ProblemRow(problem: $0) }
         ForEach(item.check.warnings, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
         if !item.check.modIDs.isEmpty {
           Text("Mod IDs: " + item.check.modIDs.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
@@ -317,14 +353,12 @@ struct ProjectDetail: View {
             Button("Download to Compare") { store.download(item) }
           }
         case .differs(let diffs):
-          Text("\(diffs.count) file\(diffs.count == 1 ? "" : "s") differ from the latest Steam upload. Players who load your local copy get kicked for a checksum mismatch until you upload.")
-          ForEach(diffs.prefix(300)) { d in
-            HStack(alignment: .firstTextBaseline) {
-              Text(d.kind.rawValue).font(.caption).foregroundStyle(d.kind == .onlyOnSteam ? .red : .orange).frame(width: 110, alignment: .leading)
-              Text(d.path).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            }
-          }
+          Text("\(diffs.count) file\(diffs.count == 1 ? " differs" : "s differ") from the latest Steam upload. Players who load your local copy get kicked for a checksum mismatch until you upload.")
+          ForEach(diffs.prefix(300)) { FileDifferenceRow(file: $0) }
           if diffs.count > 300 { Text("…and \(diffs.count - 300) more").font(.caption) }
+        }
+        if let p = item.previewChange {
+          Label("The preview image (\(p.path)) isn't on Steam yet. It goes with the next upload.", systemImage: "photo").foregroundStyle(.orange)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -334,53 +368,20 @@ struct ProjectDetail: View {
     }
   }
 
-  // MARK: upload
+  // MARK: change notes
 
-  var uploadBox: some View {
+  var changeNotes: some View {
     GroupBox {
       VStack(alignment: .leading, spacing: 8) {
-        Text("Change note (shows on the item's Change Notes tab)").font(.callout)
-        TextEditor(text: $changeNote)
+        Text("Sent with the next upload. Players see them on the item's Change Notes tab.").font(.callout)
+        TextEditor(text: $item.changeNote)
           .frame(minHeight: 60)
           .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
-        if editing {
-          Label("Save your page edits to workshop.txt first.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-        }
-        if uploadBlocked {
-          Label("Sync the page first with the buttons under the description. Uploading now would overwrite the Steam page.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-        }
-        HStack {
-          Spacer()
-          Button(project.workshopID == nil ? "Publish to Steam…" : "Upload to Steam…") { confirmUpload = true }
-            .buttonStyle(.borderedProminent)
-            .disabled(!item.check.errors.isEmpty || editing || uploadBlocked)
-        }
       }
       .padding(6)
     } label: {
-      Label(project.workshopID == nil ? "Publish" : "Upload", systemImage: "icloud.and.arrow.up")
+      Label("Change Notes", systemImage: "text.bubble")
     }
-    .confirmationDialog(confirmTitle, isPresented: $confirmUpload) {
-      Button(project.workshopID == nil ? "Publish" : "Upload") {
-        if project.workshopID == nil { store.publish(item, note: changeNote) } else { store.upload(item, note: changeNote) }
-        changeNote = ""
-      }
-    } message: {
-      Text(project.workshopID == nil
-        ? "Creates a new Workshop item as \(project.page.visibility.label.lowercased()) and uploads Contents, the preview and the page."
-        : "Uploads Contents, the preview and the page from workshop.txt. Subscribers get the update.\n\n" + uploadPageChanges)
-    }
-  }
-
-  var uploadPageChanges: String {
-    guard let sp = item.steamPage else { return "Steam's page hasn't been checked yet, so page changes can't be listed." }
-    var lines = PageField.allCases.filter { !project.page.same($0, as: sp) }.map { "• \($0.rawValue): \(sp.changeSummary($0, to: project.page))" }
-    if let p = item.idProblem { lines.append("• ID lines will be fixed: \(p)") }
-    return lines.isEmpty ? "The page text and tags don't change." : "Page changes on Steam:\n" + lines.joined(separator: "\n")
-  }
-
-  var confirmTitle: String {
-    "\(project.workshopID == nil ? "Publish" : "Upload") \"\(project.page.title)\" to the Steam Workshop?"
   }
 }
 

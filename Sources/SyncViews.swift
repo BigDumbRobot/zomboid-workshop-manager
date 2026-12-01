@@ -183,6 +183,22 @@ struct SyncSheet: View {
   }
 }
 
+/// Lines only in the new text (green) and only in the old text (red).
+struct DiffLines: View {
+  var lines: [DiffLine]
+  var body: some View {
+    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+      Text((line.added ? "+ " : "− ") + (line.text.isEmpty ? "(blank line)" : line.text))
+        .font(.system(.caption, design: .monospaced))
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background((line.added ? Color.green : Color.red).opacity(0.15))
+    }
+  }
+}
+
 /// Exactly what will change, with a tick box per field.
 struct SyncReview: View {
   var plan: SyncPlan
@@ -205,15 +221,7 @@ struct SyncReview: View {
           if let w = change.warning {
             Label(w, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
           }
-          ForEach(Array(change.lines.enumerated()), id: \.offset) { _, line in
-            Text((line.added ? "+ " : "− ") + (line.text.isEmpty ? "(blank line)" : line.text))
-              .font(.system(.caption, design: .monospaced))
-              .textSelection(.enabled)
-              .fixedSize(horizontal: false, vertical: true)
-              .padding(.horizontal, 6).padding(.vertical, 2)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background((line.added ? Color.green : Color.red).opacity(0.15))
-          }
+          DiffLines(lines: change.lines)
         }
         Divider()
       }

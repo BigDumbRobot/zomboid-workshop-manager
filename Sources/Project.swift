@@ -3,6 +3,7 @@
 // own uploader (zombie.core.znet.SteamWorkshopItem) so results match it.
 
 import AppKit
+import CryptoKit
 import Foundation
 
 enum Visibility: Int32, CaseIterable, Identifiable, Codable {
@@ -157,12 +158,20 @@ struct IDLines: Equatable {
   }
 }
 
+/// Something that stops an upload, and how to fix it.
+struct UploadProblem: Hashable {
+  var text: String
+  var fix: String
+}
+
 struct CheckResult {
-  var errors: [String] = []
+  var errors: [UploadProblem] = []
   var warnings: [String] = []
   var excluded: [String] = []
   var modIDs: [String] = []
   var mapFolders: [String] = []
+
+  mutating func fail(_ text: String, fix: String) { errors.append(UploadProblem(text: text, fix: fix)) }
 }
 
 final class Project: Identifiable {
@@ -314,28 +323,28 @@ final class Project: Identifiable {
     }
 
     if !fm.fileExists(atPath: preview.path) {
-      r.errors.append("\(options.preview) is missing next to workshop.txt.")
+      r.fail("\(options.preview) is missing next to workshop.txt.", fix: "Click Choose Preview Image… or Make Preview GIF… in the top bar.")
     } else if options.steamPreviewRules {
       // Steam: PNG, JPG or GIF under 1 MB, any size.
       let size = (try? fm.attributesOfItem(atPath: preview.path)[.size] as? Int) ?? 0
-      if size >= 1_048_576 { r.errors.append("\(options.preview) is \(size / 1024) KB. Steam allows less than 1 MB.") }
+      if size >= 1_048_576 { r.fail("\(options.preview) is \(size / 1024) KB. Steam allows less than 1 MB.", fix: "Make the image smaller, or pick another with Choose Preview Image… in the top bar.") }
       if !["png", "jpg", "jpeg", "gif"].contains(preview.pathExtension.lowercased()) {
-        r.errors.append("\(options.preview): Steam previews must be PNG, JPG or GIF.")
+        r.fail("\(options.preview): Steam previews must be PNG, JPG or GIF.", fix: "Pick a PNG, JPG or GIF with Choose Preview Image… in the top bar.")
       }
       r.warnings.append("The preview follows Steam's rules, not the game's. The in-game uploader will refuse this project; upload it from this app.")
     } else {
       // Game: PNG, at most 1,024,000 bytes, square 256 or 512 px.
       let size = (try? fm.attributesOfItem(atPath: preview.path)[.size] as? Int) ?? 0
-      if size > 1_024_000 { r.errors.append("preview.png is \(size / 1024) KB. The game allows at most 1000 KB.") }
+      if size > 1_024_000 { r.fail("preview.png is \(size / 1024) KB. The game allows at most 1000 KB.", fix: "Make the image smaller, or pick another with Choose Preview Image… in the top bar.") }
       if let rep = NSImageRep(contentsOf: preview) {
         let w = rep.pixelsWide, h = rep.pixelsHigh
-        if w != h || (w != 256 && w != 512) { r.errors.append("preview.png is \(w)×\(h). It must be 256×256 or 512×512.") }
+        if w != h || (w != 256 && w != 512) { r.fail("preview.png is \(w)×\(h). It must be 256×256 or 512×512.", fix: "Resize it, or pick it again with Choose Preview Image… in the top bar. Images of other sizes then use Steam's rules.") }
       } else {
-        r.errors.append("preview.png is not a readable PNG.")
+        r.fail("preview.png is not a readable PNG.", fix: "Pick another image with Choose Preview Image… in the top bar.")
       }
     }
 
-    if page.title.trimmingCharacters(in: .whitespaces).isEmpty { r.errors.append("The title is empty.") }
+    if page.title.trimmingCharacters(in: .whitespaces).isEmpty { r.fail("The title is empty.", fix: "Type a title in the Page section, then click Save to workshop.txt.") }
     if page.title == "Mod Template" { r.warnings.append("The game always uploads an item titled \"Mod Template\" as private.") }
     let allowed = Set(allowedTags.map { $0.lowercased() })
     if !allowed.isEmpty {
@@ -349,24 +358,24 @@ final class Project: Identifiable {
     }
 
     guard isDir(contents) else {
-      r.errors.append("The Contents folder is missing.")
+      r.fail("The Contents folder is missing.", fix: "Create a Contents folder next to workshop.txt, with your mod in Contents/mods/<your mod>/.")
       return r
     }
     let top = entries(contents)
-    if top.isEmpty { r.errors.append("The Contents folder is empty.") }
+    if top.isEmpty { r.fail("The Contents folder is empty.", fix: "Put your mod in Contents/mods/<your mod>/. If it is already there, check that .workshopignore does not leave it out.") }
     for item in top {
       guard isDir(item) else {
-        r.errors.append("Contents/\(item.lastPathComponent): only folders are allowed directly in Contents.")
+        r.fail("Contents/\(item.lastPathComponent): only folders are allowed directly in Contents.", fix: "Move this file into your mod's folder, delete it, or leave it out with .workshopignore.")
         continue
       }
       switch item.lastPathComponent {
       case "buildings", "creative": break
       case "mods":
         let mods = entries(item)
-        if mods.isEmpty { r.errors.append("Contents/mods is empty.") }
+        if mods.isEmpty { r.fail("Contents/mods is empty.", fix: "Put your mod's folder in Contents/mods. If it is already there, check that .workshopignore does not leave it out.") }
         for mod in mods {
           guard isDir(mod) else {
-            r.errors.append("Contents/mods/\(mod.lastPathComponent): only mod folders are allowed in mods.")
+            r.fail("Contents/mods/\(mod.lastPathComponent): only mod folders are allowed in mods.", fix: "Move this file into your mod's folder, delete it, or leave it out with .workshopignore.")
             continue
           }
           var foundInfo = false
@@ -381,7 +390,7 @@ final class Project: Identifiable {
               let idLine = text.components(separatedBy: .newlines).first { $0.hasPrefix("id=") }
               let modID = idLine.map { String($0.dropFirst(3)).trimmingCharacters(in: .whitespaces) } ?? ""
               if modID.isEmpty {
-                r.errors.append("\(mod.lastPathComponent)/\(name)/mod.info has no id= line.")
+                r.fail("\(mod.lastPathComponent)/\(name)/mod.info has no id= line.", fix: "Open this mod.info in a text editor and add a line such as id=MyModID.")
               } else if !r.modIDs.contains(modID) {
                 r.modIDs.append(modID)
               }
@@ -391,16 +400,16 @@ final class Project: Identifiable {
               if fm.fileExists(atPath: map.appendingPathComponent("map.info").path) {
                 if !r.mapFolders.contains(map.lastPathComponent) { r.mapFolders.append(map.lastPathComponent) }
               } else {
-                r.errors.append("Map folder \(map.lastPathComponent) has no map.info.")
+                r.fail("Map folder \(map.lastPathComponent) has no map.info.", fix: "Add a map.info file to this map folder, or remove the folder if it is not a map.")
               }
             }
           }
           if !foundInfo {
-            r.errors.append("Contents/mods/\(mod.lastPathComponent) has no mod.info in common/ or a version folder like 42/.")
+            r.fail("Contents/mods/\(mod.lastPathComponent) has no mod.info in common/ or a version folder like 42/.", fix: "Add a mod.info file with an id= line to this mod's common/ or 42/ folder.")
           }
         }
       default:
-        r.errors.append("Contents/\(item.lastPathComponent): only buildings/, creative/ and mods/ are allowed in Contents.")
+        r.fail("Contents/\(item.lastPathComponent): only buildings/, creative/ and mods/ are allowed in Contents.", fix: "Move this folder into your mod's folder, delete it, or leave it out with .workshopignore.")
       }
     }
 
@@ -410,7 +419,7 @@ final class Project: Identifiable {
       let name = (rel as NSString).lastPathComponent
       if name.lowercased().hasSuffix("pyramid.zip") { continue }
       if blocked.contains(where: { name.hasSuffix($0) }) {
-        r.errors.append("\(rel): the game does not allow \(blocked.joined(separator: " ")) files. Exclude it with .workshopignore.")
+        r.fail("\(rel): the game does not allow \(blocked.joined(separator: " ")) files.", fix: "Delete this file, or add it to .workshopignore.")
       }
     }
     // The game loads your local Contents, so an excluded file the game uses
@@ -433,6 +442,17 @@ struct FileDifference: Identifiable, Hashable {
   var kind: Kind
   var path: String
   var id: String { kind.rawValue + path }
+}
+
+/// How the preview image differs from the one on Steam; nil when it doesn't, or
+/// when that can't be told. Steam's preview URL ends with the image's SHA-1.
+func comparePreview(local: URL, steamURL: String) -> FileDifference? {
+  guard let data = try? Data(contentsOf: local) else { return nil }
+  if steamURL.isEmpty { return FileDifference(kind: .notOnSteam, path: local.lastPathComponent) }
+  guard let onSteam = steamURL.split(separator: "/").last,
+        onSteam.range(of: "^[0-9A-Fa-f]{40}$", options: .regularExpression) != nil else { return nil }
+  let here = Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  return here == onSteam.lowercased() ? nil : FileDifference(kind: .changed, path: local.lastPathComponent)
 }
 
 func listFiles(_ root: URL) -> [String: URL] {

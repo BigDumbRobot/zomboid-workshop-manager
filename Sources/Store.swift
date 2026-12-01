@@ -29,6 +29,12 @@ final class ItemState: ObservableObject, Identifiable {
   @Published var steam: SteamItem?
   @Published var page: PageSync = .unknown
   @Published var content: ContentSync = .unknown
+  /// Set when the preview image isn't the one on Steam.
+  @Published var previewChange: FileDifference?
+  /// The change note for the next upload. Kept until an upload succeeds.
+  @Published var changeNote = ""
+  /// The upload being checked and confirmed, shown in a sheet.
+  @Published var upload: UploadReview?
   @Published var busy: String?
   @Published var message: String?
   @Published var error: String?
@@ -49,6 +55,53 @@ final class ItemState: ObservableObject, Identifiable {
     self.project = project
     draft = project.page
     draftBase = project.page
+  }
+
+  /// Files that differ from the latest upload: Contents and the preview image.
+  /// workshop.txt doesn't count, because page sync handles it. Empty until
+  /// Contents can be compared.
+  var changedFiles: [FileDifference] {
+    let preview = previewChange.map { [$0] } ?? []
+    switch content {
+    case .match: return preview
+    case .differs(let d): return d + preview
+    case .unknown, .steamCopyMissing: return []
+    }
+  }
+
+  /// A project that isn't on Steam yet can always be published.
+  var hasUpload: Bool { project.workshopID == nil || !changedFiles.isEmpty }
+
+  /// Everything that must be fixed before an upload.
+  var uploadProblems: [UploadProblem] {
+    var out = check.errors
+    if !unsaved.isEmpty {
+      out.append(UploadProblem(
+        text: "These page edits aren't saved: \(unsaved.map(\.rawValue).joined(separator: ", ")).",
+        fix: "In the Page section, click Save to workshop.txt to keep them or Discard Changes to drop them."))
+    }
+    // When the descriptions differ, the one that gets chosen is checked instead.
+    if steamPage.map({ project.page.same(.description, as: $0) }) ?? true, let p = lengthProblem(project.page) { out.append(p) }
+    return out
+  }
+
+  private func lengthProblem(_ page: PageText) -> UploadProblem? {
+    // Before publishing, use an id as long as a real one.
+    let lines = IDLines(workshopID: project.workshopID ?? "0000000000", modIDs: check.modIDs, mapFolders: check.mapFolders)
+    let over = lines.appended(to: page.description).utf8.count - IDLines.maxBytes
+    guard over > 0 else { return nil }
+    return UploadProblem(
+      text: "The description is \(over) bytes too long with the ID lines, so Steam could cut them off.",
+      fix: "Shorten the description in the Page section, then click Save to workshop.txt.")
+  }
+
+  /// What stops this page, made from the chosen versions, from being uploaded.
+  func problems(sending page: PageText) -> [UploadProblem] {
+    var out = lengthProblem(page).map { [$0] } ?? []
+    if page.title.trimmingCharacters(in: .whitespaces).isEmpty {
+      out.append(UploadProblem(text: "The title is empty.", fix: "Choose the version that has a title."))
+    }
+    return out
   }
 
   var unsaved: [PageField] { PageField.allCases.filter { !draft.identical($0, to: project.page) } }
@@ -133,8 +186,7 @@ final class ItemState: ObservableObject, Identifiable {
 
   var needsAttention: Bool {
     if !syncNotes.isEmpty || page.needsAttention || !check.errors.isEmpty { return true }
-    if case .differs = content { return true }
-    return false
+    return !changedFiles.isEmpty
   }
 }
 
@@ -240,7 +292,20 @@ final class Store: ObservableObject {
     else { item.page = .bothEdited }
   }
 
+  /// Files edited outside the app: compare again when it comes to the front or a project is opened.
+  func recheckSelected() {
+    guard let item = items.first(where: { $0.id == selection }), item.busy == nil, item.upload == nil, item.plan == nil else { return }
+    reloadLocal(item)
+  }
+
   func updateContentSync(_ item: ItemState) {
+    item.previewChange = item.steam.flatMap { $0.result == 1 ? comparePreview(local: item.project.preview, steamURL: $0.previewURL) : nil }
+    // Every upload sends a preview, so no preview and no files means nothing was
+    // ever uploaded (the first upload failed). Nothing to download or compare.
+    if let s = item.steam, s.result == 1, s.previewURL.isEmpty, s.installedFolder == nil {
+      item.content = .differs(allFiles(item))
+      return
+    }
     guard let s = item.steam, let folder = s.installedFolder,
           FileManager.default.fileExists(atPath: folder),
           (s.installedTime ?? 0) >= s.timeUpdated else {
@@ -249,6 +314,10 @@ final class Store: ObservableObject {
     }
     let diffs = compareFolders(local: item.project.uploadFiles().included, steam: URL(fileURLWithPath: folder))
     item.content = diffs.isEmpty ? .match : .differs(diffs)
+  }
+
+  private func allFiles(_ item: ItemState) -> [FileDifference] {
+    item.project.uploadFiles().included.keys.sorted().map { FileDifference(kind: .notOnSteam, path: $0) }
   }
 
   // MARK: Steam helper
@@ -592,38 +661,103 @@ final class Store: ObservableObject {
     }
   }
 
-  /// Full upload, the same calls as the game's uploader.
-  func upload(_ item: ItemState, note: String) {
-    guard item.project.workshopID != nil else { publish(item, note: note); return }
-    let reviewed = item.steamRaw, saved = item.project.page
-    run(item, "Checking the Steam page before uploading") {
-      // The upload sends the whole page, so it must be the one that was confirmed.
-      self.reloadLocal(item)
-      let localSame = item.project.page == saved
-      try await self.fetchSteam(item)
-      guard localSame, item.steamRaw == reviewed, ![.steamEdited, .bothEdited, .differs].contains(item.page) else {
-        throw HelperFailure(description: "The page changed after you confirmed, so nothing was uploaded. Check the sync buttons under the description, then upload again.")
+  // MARK: upload (check, confirm, send)
+
+  /// Reads the files, workshop.txt and Steam again.
+  private func makeUploadReview(_ item: ItemState) async throws -> UploadReview {
+    reloadLocal(item)
+    let isNew = item.project.workshopID == nil
+    if !isNew {
+      try await fetchSteam(item)
+      updateContentSync(item)
+      if item.content == .steamCopyMissing {
+        throw HelperFailure(description: "Steam has an upload this Mac doesn't have, so files can't be compared. Nothing was uploaded. Click Download to Compare, then try again.")
       }
-      return try await self.submitAll(item, note: note)
+    }
+    let page = item.project.page
+    let newPreview = isNew && FileManager.default.fileExists(atPath: item.project.preview.path)
+      ? [FileDifference(kind: .notOnSteam, path: item.project.preview.lastPathComponent)] : []
+    return UploadReview(
+      isNew: isNew, problems: item.uploadProblems, warnings: item.check.warnings,
+      files: isNew ? allFiles(item) + newPreview : item.changedFiles,
+      page: page, steamPage: item.steamPage, steamRaw: item.steamRaw,
+      states: item.steamPage.map { fieldStates(local: page, steam: $0, base: item.base) } ?? [:], idProblem: item.idProblem)
+  }
+
+  /// Runs every check, then opens the sheet with what to fix or what will be
+  /// uploaded. Sends nothing.
+  func reviewUpload(_ item: ItemState) {
+    run(item, "Running the upload checks") {
+      do {
+        let review = try await self.makeUploadReview(item)
+        if review.files.isEmpty && review.problems.isEmpty {
+          item.upload = nil
+          return "There are no file changes to upload."
+        }
+        item.upload = review
+      } catch {
+        item.upload = nil  // so the error isn't hidden behind the sheet
+        throw error
+      }
+      return nil
+    }
+  }
+
+  /// Uploads or publishes what was confirmed, after running every check again.
+  /// `fromSteam`: the fields where Steam's version was chosen. They are saved to
+  /// workshop.txt first, so the upload and workshop.txt always match.
+  func confirmUpload(_ item: ItemState, _ review: UploadReview, fromSteam: Set<PageField> = []) {
+    guard item.busy == nil else { return }
+    item.upload = nil
+    let note = item.changeNote.trimmingCharacters(in: .whitespacesAndNewlines)
+    run(item, "Checking that nothing changed since you confirmed") {
+      let now = try await self.makeUploadReview(item)
+      guard now.problems.isEmpty, now.isNew == review.isNew, now.files == review.files,
+            now.page == review.page, now.steamRaw == review.steamRaw else {
+        throw HelperFailure(description: "Something changed after you confirmed, so nothing was uploaded. Click the upload button to check and confirm again.")
+      }
+      if review.isNew { return try await self.publish(item, note: note) }
+      let target = review.target(fromSteam: fromSteam)
+      if let p = item.problems(sending: target).first {
+        throw HelperFailure(description: "\(p.text) Nothing was changed or uploaded. \(p.fix)")
+      }
+      let fields = review.differing.filter(fromSteam.contains)
+      guard !fields.isEmpty else { return try await self.submitAll(item, note: note) }
+      try self.saveChosen(item, target, fields)
+      let saved = "workshop.txt updated from Steam: \(fields.map(\.rawValue).joined(separator: ", "))."
+      do {
+        return [try await self.submitAll(item, note: note), saved].compactMap { $0 }.joined(separator: "\n")
+      } catch {
+        throw HelperFailure(description: "\(saved) The old file is backed up. The upload was not confirmed: \(error)")
+      }
+    }
+  }
+
+  /// Saves the chosen Steam versions to workshop.txt and reads them back.
+  private func saveChosen(_ item: ItemState, _ target: PageText, _ fields: [PageField]) throws {
+    item.busy = "Saving workshop.txt"
+    try item.project.write(page: target)
+    item.acceptSaved(fields)
+    item.check = item.project.check(allowedTags: allowedTags)
+    updatePageSync(item)
+    let wrong = PageField.allCases.filter { !item.project.page.same($0, as: target) }.map(\.rawValue)
+    guard wrong.isEmpty else {
+      throw HelperFailure(description: "workshop.txt was saved, but these don't match when read back: \(wrong.joined(separator: ", ")). Nothing was uploaded. The old file is backed up.")
     }
   }
 
   /// Creates a new Workshop item, writes its id into workshop.txt, then uploads.
-  func publish(_ item: ItemState, note: String) {
-    run(item, "Creating the Workshop item") {
-      // Check the length before creating anything, with an id as long as a real one.
-      _ = try self.withIDLines(item.project.page.description,
-        IDLines(workshopID: "0000000000", modIDs: item.check.modIDs, mapFolders: item.check.mapFolders), item)
-      let raw = try await self.helper(["create"])
-      guard let dict = raw as? [String: Any], let newID = dict["id"] as? String else {
-        throw HelperFailure(description: "Steam did not return the new item's id.")
-      }
-      try item.project.write(page: item.project.page, id: newID)
-      item.check = item.project.check(allowedTags: self.allowedTags)
-      let done = try await self.submitAll(item, note: note.isEmpty ? "First upload" : note)
-      if dict["needsLegalAgreement"] as? Bool == true { return self.legalText }
-      return "Published as Workshop item \(newID). " + (done ?? "")
+  private func publish(_ item: ItemState, note: String) async throws -> String? {
+    item.busy = "Creating the Workshop item"
+    let raw = try await self.helper(["create"])
+    guard let dict = raw as? [String: Any], let newID = dict["id"] as? String else {
+      throw HelperFailure(description: "Steam did not return the new item's id.")
     }
+    try item.project.write(page: item.project.page, id: newID)
+    item.check = item.project.check(allowedTags: self.allowedTags)
+    let done = try await self.submitAll(item, note: note.isEmpty ? "First upload" : note)
+    if dict["needsLegalAgreement"] as? Bool == true { return self.legalText }
+    return "Published as Workshop item \(newID). " + (done ?? "")
   }
 
   private func submitAll(_ item: ItemState, note: String) async throws -> String? {
@@ -643,6 +777,7 @@ final class Store: ObservableObject {
       visibility: (p.title == "Mod Template" ? Visibility.private : p.visibility).rawValue, tags: p.tags,
       contentFolder: staging.path, previewFile: item.project.preview.path, changeNote: note)
     let raw = try await helper(["submit"], input: try JSONEncoder().encode(update), progress: progressSetter(item))
+    item.changeNote = ""
     // Lets Zomboid Server Monitor (or anything else listening) react right away.
     DistributedNotificationCenter.default().postNotificationName(
       .init("io.github.lilpzmods.zomboid-workshop.uploaded"), object: wid, userInfo: nil, deliverImmediately: true)
