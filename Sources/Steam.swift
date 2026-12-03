@@ -25,6 +25,34 @@ struct SteamItem: Codable {
   var installedFolder: String?
   var installedTime: UInt32?
   var stats: [String: UInt64]? = nil
+  /// The item's required items (Workshop ids).
+  var children: [String]? = nil
+  /// The extra images and videos on the item's page, in Steam's order.
+  var media: [SteamMedia]? = nil
+}
+
+/// One extra image or video on a Workshop page. `index` is its place in
+/// Steam's list, which is what removing it needs.
+/// One image file or YouTube video id to add to a Workshop page.
+struct MediaAdd: Codable {
+  var image: String?
+  var video: String?
+}
+
+struct SteamMedia: Codable, Equatable, Hashable {
+  var index: Int
+  /// EItemPreviewType: 0 image, 1 YouTube video, others not used by this app.
+  var type: Int32
+  /// The image URL, or the YouTube video id.
+  var value: String
+  /// The file name an image was uploaded from, as Steam remembers it.
+  var fileName: String
+
+  var isVideo: Bool { type == 1 }
+  var thumbnail: URL? {
+    isVideo ? URL(string: "https://img.youtube.com/vi/\(value)/mqdefault.jpg") : URL(string: value)
+  }
+  var link: URL? { isVideo ? URL(string: "https://www.youtube.com/watch?v=\(value)") : URL(string: value) }
 }
 
 final class Steam {
@@ -103,6 +131,8 @@ final class Steam {
     var list = ids
     let handle = try fn("SteamAPI_ISteamUGC_CreateQueryUGCDetailsRequest", Create.self)(ugc, &list, UInt32(list.count))
     _ = try fn("SteamAPI_ISteamUGC_SetReturnLongDescription", SetBool.self)(ugc, handle, true)
+    _ = try fn("SteamAPI_ISteamUGC_SetReturnChildren", SetBool.self)(ugc, handle, true)
+    _ = try fn("SteamAPI_ISteamUGC_SetReturnAdditionalPreviews", SetBool.self)(ugc, handle, true)
     let call = try fn("SteamAPI_ISteamUGC_SendQueryUGCRequest", Send.self)(ugc, handle)
     defer { _ = try? fn("SteamAPI_ISteamUGC_ReleaseQueryUGCRequest", Release.self)(ugc, handle) }
     try wait(call, timeout: 60)
@@ -113,6 +143,13 @@ final class Steam {
     let getStat = try fn("SteamAPI_ISteamUGC_GetQueryUGCStatistic", Stat.self)
     // EItemStatistic values, named like the Steam Web API fields.
     let statNames: [(Int32, String)] = [(0, "subs"), (1, "favs"), (3, "life_subs"), (4, "life_favs"), (6, "views"), (10, "comments")]
+    typealias Children = @convention(c) (OpaquePointer?, UInt64, UInt32, UnsafeMutablePointer<UInt64>, UInt32) -> Bool
+    let getChildren = try fn("SteamAPI_ISteamUGC_GetQueryUGCChildren", Children.self)
+    typealias NumMedia = @convention(c) (OpaquePointer?, UInt64, UInt32) -> UInt32
+    typealias Media = @convention(c) (OpaquePointer?, UInt64, UInt32, UInt32, UnsafeMutablePointer<CChar>, UInt32,
+                                      UnsafeMutablePointer<CChar>, UInt32, UnsafeMutablePointer<Int32>) -> Bool
+    let numMedia = try fn("SteamAPI_ISteamUGC_GetQueryUGCNumAdditionalPreviews", NumMedia.self)
+    let getMedia = try fn("SteamAPI_ISteamUGC_GetQueryUGCAdditionalPreview", Media.self)
     var items: [SteamItem] = []
     // SteamUGCDetails_t, packed to 4 bytes on macOS. The buffer is oversized
     // on purpose; fields are read by their SDK offsets.
@@ -144,6 +181,17 @@ final class Steam {
         if getStat(ugc, handle, index, stat, &v) { stats[name] = v }
       }
       item.stats = stats
+      let count = u32(9760)
+      var kids = [UInt64](repeating: 0, count: Int(count))
+      if count > 0, getChildren(ugc, handle, index, &kids, count) { item.children = kids.map { String($0) } } else { item.children = [] }
+      var media: [SteamMedia] = []
+      for m in 0..<numMedia(ugc, handle, index) {
+        var value = [CChar](repeating: 0, count: 1024), name = [CChar](repeating: 0, count: 1024)
+        var type: Int32 = 0
+        guard getMedia(ugc, handle, index, m, &value, 1024, &name, 1024, &type) else { continue }
+        media.append(SteamMedia(index: Int(m), type: type, value: String(cString: value), fileName: String(cString: name)))
+      }
+      item.media = media
       items.append(item)
     }
     return items
@@ -224,6 +272,20 @@ final class Steam {
     if result != 1 { throw SteamError.message("Delete failed (Steam EResult \(result)\(eresultHint(result))).") }
   }
 
+  /// Adds (or removes) a required item on a Workshop item you own.
+  func dependency(_ parent: UInt64, _ child: UInt64, add: Bool) throws {
+    typealias Dep = @convention(c) (OpaquePointer?, UInt64, UInt64) -> UInt64
+    let call = try fn(add ? "SteamAPI_ISteamUGC_AddDependency" : "SteamAPI_ISteamUGC_RemoveDependency", Dep.self)(ugc, parent, child)
+    try wait(call, timeout: 60)
+    // Add/RemoveUGCDependencyResult_t (pack 4): EResult @0, parent @4, child @12; 20 bytes.
+    let buf = UnsafeMutableRawPointer.allocate(byteCount: 20, alignment: 8)
+    defer { buf.deallocate() }
+    memset(buf, 0, 20)
+    try callResult(call, into: buf, size: 20, callback: add ? 3412 : 3413)
+    let result = buf.load(fromByteOffset: 0, as: Int32.self)
+    if result != 1 { throw SteamError.message("Steam refused the required item change (EResult \(result)\(eresultHint(result))).") }
+  }
+
   struct Update: Codable {
     var id: String
     var title: String?
@@ -233,6 +295,10 @@ final class Steam {
     var contentFolder: String?
     var previewFile: String?
     var changeNote: String
+    /// Extra images and videos to remove, by their index in Steam's list.
+    var removeMedia: [Int]? = nil
+    /// Extra images (file paths) and YouTube videos (ids) to add, in this order.
+    var addMedia: [MediaAdd]? = nil
   }
 
   /// Submits an item update. Nil fields stay as they are on Steam.
@@ -273,6 +339,26 @@ final class Steam {
     }
     if let c = u.contentFolder { try setStr("SteamAPI_ISteamUGC_SetItemContent", c) }
     if let p = u.previewFile { try setStr("SteamAPI_ISteamUGC_SetItemPreview", p) }
+    if let remove = u.removeMedia {
+      typealias Remove = @convention(c) (OpaquePointer?, UInt64, UInt32) -> Bool
+      let f = try fn("SteamAPI_ISteamUGC_RemoveItemPreview", Remove.self)
+      // Highest first, so each index still points at the same entry.
+      for i in Set(remove).sorted(by: >) {
+        guard f(ugc, handle, UInt32(i)) else { throw SteamError.message("Steam rejected removing extra image or video \(i + 1).") }
+      }
+    }
+    if let adds = u.addMedia {
+      typealias AddFile = @convention(c) (OpaquePointer?, UInt64, UnsafePointer<CChar>, Int32) -> Bool
+      let addFile = try fn("SteamAPI_ISteamUGC_AddItemPreviewFile", AddFile.self)
+      let addVideo = try fn("SteamAPI_ISteamUGC_AddItemPreviewVideo", SetStr.self)
+      for a in adds {
+        if let path = a.image {
+          guard addFile(ugc, handle, path, 0) else { throw SteamError.message("Steam rejected the image \((path as NSString).lastPathComponent).") }
+        } else if let v = a.video {
+          guard addVideo(ugc, handle, v) else { throw SteamError.message("Steam rejected the YouTube video \(v).") }
+        }
+      }
+    }
 
     let call = try fn("SteamAPI_ISteamUGC_SubmitItemUpdate", Submit.self)(ugc, handle, u.changeNote)
     let progress = try fn("SteamAPI_ISteamUGC_GetItemUpdateProgress", Progress.self)

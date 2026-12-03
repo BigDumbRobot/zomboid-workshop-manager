@@ -176,9 +176,14 @@ struct ProjectDetail: View {
           StatsBox(snapshots: store.history.snapshots(wid)).id("\(wid)-\(store.historyVersion)")
         }
         pageEditor
+        if project.workshopID != nil { MediaBox(item: item) }
         checks
+        requiredItems
         files
         changeNotes
+        if let wid = project.workshopID {
+          UploadHistoryBox(item: item, records: store.uploads.records(wid)).id("\(wid)-\(store.uploadsVersion)")
+        }
       }
       .padding(20)
       .frame(maxWidth: 1400, alignment: .leading)
@@ -240,6 +245,9 @@ struct ProjectDetail: View {
     if let wid = project.workshopID {
       Button("Open on Steam") {
         NSWorkspace.shared.open(URL(string: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(wid)")!)
+      }
+      Button("Comments") {
+        NSWorkspace.shared.open(URL(string: "https://steamcommunity.com/sharedfiles/filedetails/comments/\(wid)")!)
       }
     }
     Button("Reload") { store.reloadLocal(item) }
@@ -312,6 +320,34 @@ struct ProjectDetail: View {
     panel.message = "Best: a square PNG, 256×256 or 512×512, at most 1000 KB. Other PNG, JPG or GIF images under 1 MB use Steam's rules."
     if panel.runModal() == .OK, let url = panel.url {
       store.choosePreview(item, from: url, steamRules: !Store.meetsGameRules(url))
+    }
+  }
+
+  // MARK: required items
+
+  @ViewBuilder var requiredItems: some View {
+    let req = store.required(item)
+    if !req.isEmpty {
+      GroupBox {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(req, id: \.modID) { r in
+            if let w = r.workshopID {
+              Label("\(r.modID) (\(w))" + (r.onSteam ? "" : ": not set on Steam yet"), systemImage: r.onSteam ? "checkmark.circle" : "exclamationmark.triangle")
+                .foregroundStyle(r.onSteam ? .green : .orange)
+            } else {
+              Label("\(r.modID): not one of your projects here, so add it on its Steam page by hand", systemImage: "questionmark.circle")
+                .foregroundStyle(.secondary)
+            }
+          }
+          if project.workshopID != nil, req.contains(where: { !$0.onSteam && $0.workshopID != nil }) {
+            Button("Add Missing Required Items on Steam") { store.addRequiredItems(item) }.disabled(item.busy != nil || item.steam == nil)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(6)
+      } label: {
+        Label("Required Items (from mod.info require=)", systemImage: "link")
+      }
     }
   }
 

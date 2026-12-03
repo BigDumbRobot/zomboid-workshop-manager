@@ -50,6 +50,8 @@ final class ItemState: ObservableObject, Identifiable {
   @Published var stage: SyncStage = .review
   /// The last sync's result, shown under the sync buttons.
   @Published var lastSync: String?
+  /// Extra images and videos waiting to be added to or removed from Steam.
+  @Published var pendingMedia = PendingMedia()
 
   init(project: Project) {
     self.project = project
@@ -201,6 +203,8 @@ final class Store: ObservableObject {
   @Published var globalError: String?
   var allowedTags: [String] = []
   lazy var history = StatsHistory(directory: supportDir)
+  lazy var uploads = UploadLog(directory: supportDir)
+  @Published var uploadsVersion = 0
   @Published var historyVersion = 0
   private var timer: Timer?
   private let steamQueue = DispatchQueue(label: "steam-helper")
@@ -392,6 +396,7 @@ final class Store: ObservableObject {
       lastRefresh = Date()
       notifySteamEdits()
       notifyIDProblems()
+      notifyComments()
     } catch {
       globalError = "\(error)"
     }
@@ -429,6 +434,26 @@ final class Store: ObservableObject {
       content.title = "Workshop ID lines need fixing"
       content.body = "\(item.project.page.title): \(problem) Open Zomboid Workshop Manager to fix them."
       content.userInfo = ["workshopID": wid]
+      UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
+    }
+    saveJSON(notified, notifiedFile)
+  }
+
+  /// One notification when an item's comment count goes up. The first check
+  /// of an item only records its count.
+  private func notifyComments() {
+    var notified = loadJSON(notifiedFile, as: [String: String].self) ?? [:]
+    for item in items {
+      guard let wid = item.project.workshopID, item.steam?.result == 1,
+            let count = item.steam?.stats?["comments"] else { continue }
+      let key = "comments-\(wid)"
+      defer { notified[key] = String(count) }
+      guard let last = notified[key].flatMap(UInt64.init), count > last else { continue }
+      let n = count - last
+      let content = UNMutableNotificationContent()
+      content.title = "New comment\(n == 1 ? "" : "s") on the Workshop"
+      content.body = "\(item.project.page.title): \(n) new comment\(n == 1 ? "" : "s")."
+      content.userInfo = ["workshopID": wid, "openURL": "https://steamcommunity.com/sharedfiles/filedetails/comments/\(wid)"]
       UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
     }
     saveJSON(notified, notifiedFile)
@@ -678,7 +703,7 @@ final class Store: ObservableObject {
     let newPreview = isNew && FileManager.default.fileExists(atPath: item.project.preview.path)
       ? [FileDifference(kind: .notOnSteam, path: item.project.preview.lastPathComponent)] : []
     return UploadReview(
-      isNew: isNew, problems: item.uploadProblems, warnings: item.check.warnings,
+      isNew: isNew, problems: item.uploadProblems, warnings: item.check.warnings + required(item).filter { !$0.onSteam && $0.workshopID != nil }.map { "mod.info requires \($0.modID), but it isn't a required item on Steam yet: use Add Missing Required Items." },
       files: isNew ? allFiles(item) + newPreview : item.changedFiles,
       page: page, steamPage: item.steamPage, steamRaw: item.steamRaw,
       states: item.steamPage.map { fieldStates(local: page, steam: $0, base: item.base) } ?? [:], idProblem: item.idProblem)
@@ -770,6 +795,12 @@ final class Store: ObservableObject {
     let staging = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("Zomboid Workshop Manager/staging/\(wid)/Contents")
     let files = item.project.uploadFiles()
+    // For the upload history: what differs now, or everything on a first upload.
+    var changedFiles: [String]
+    if case .differs(let diffs) = item.content { changedFiles = diffs.map { "\($0.kind.rawValue): \($0.path)" } }
+    else if item.steam == nil { changedFiles = ["First upload"] } else { changedFiles = [] }
+    if let pc = item.previewChange { changedFiles.append("Preview image: \(pc.path)") }
+    let changedFields = item.steamPage.map { sp in PageField.allCases.filter { !p.same($0, as: sp) }.map(\.rawValue) } ?? []
     try files.stage(at: staging)
     defer { try? FileManager.default.removeItem(at: staging.deletingLastPathComponent()) }
     let update = Steam.Update(
@@ -778,6 +809,8 @@ final class Store: ObservableObject {
       contentFolder: staging.path, previewFile: item.project.preview.path, changeNote: note)
     let raw = try await helper(["submit"], input: try JSONEncoder().encode(update), progress: progressSetter(item))
     item.changeNote = ""
+    uploads.add(UploadRecord(date: Date(), note: note, files: changedFiles, page: changedFields), for: wid)
+    uploadsVersion += 1
     // Lets Zomboid Server Monitor (or anything else listening) react right away.
     DistributedNotificationCenter.default().postNotificationName(
       .init("io.github.lilpzmods.zomboid-workshop.uploaded"), object: wid, userInfo: nil, deliverImmediately: true)
@@ -796,6 +829,29 @@ final class Store: ObservableObject {
   }
 
   /// Downloads the latest upload into Steam's Workshop folder so files can be compared.
+  /// What an item's mod.info requires, matched to local projects' Workshop ids.
+  struct Required { var modID: String; var workshopID: String?; var onSteam: Bool }
+
+  func required(_ item: ItemState) -> [Required] {
+    let have = Set(item.steam?.children ?? [])
+    return item.check.requiredElsewhere.map { mod in
+      let owner = items.first { $0.check.modIDs.contains(mod) }?.project.workshopID
+      return Required(modID: mod, workshopID: owner, onSteam: owner.map { have.contains($0) } ?? false)
+    }
+  }
+
+  /// Adds every required item that has a Workshop id and is missing on Steam.
+  func addRequiredItems(_ item: ItemState) {
+    guard let wid = item.project.workshopID else { return }
+    let missing = required(item).filter { !$0.onSteam }.compactMap(\.workshopID)
+    guard !missing.isEmpty else { return }
+    run(item, "Adding required items on Steam") {
+      for child in missing { _ = try await self.helper(["addDependency", wid, child]) }
+      await self.refreshSteam()
+      return "Added \(missing.count) required item\(missing.count == 1 ? "" : "s") on Steam."
+    }
+  }
+
   func download(_ item: ItemState) {
     guard let wid = item.project.workshopID else { return }
     run(item, "Downloading from Steam") {
@@ -857,12 +913,110 @@ final class Store: ObservableObject {
     }
   }
 
+  /// Writes poster.png next to every mod.info in Contents/mods and adds poster=poster.png where missing. Returns how many.
+  func writePosters(_ item: ItemState, _ png: Data) throws -> Int {
+    let fm = FileManager.default
+    let mods = item.project.folder.appendingPathComponent("Contents/mods")
+    var n = 0
+    for mod in (try? fm.contentsOfDirectory(at: mods, includingPropertiesForKeys: nil)) ?? [] {
+      for sub in (try? fm.contentsOfDirectory(at: mod, includingPropertiesForKeys: nil)) ?? [] {
+        let info = sub.appendingPathComponent("mod.info")
+        guard var text = try? String(contentsOf: info, encoding: .utf8) else { continue }
+        try png.write(to: sub.appendingPathComponent("poster.png"), options: .atomic)
+        var lines = text.components(separatedBy: "\n")
+        if let i = lines.firstIndex(where: { $0.hasPrefix("poster=") }) { lines[i] = "poster=poster.png" }
+        else { if lines.last == "" { lines.removeLast() }; lines.append("poster=poster.png"); lines.append("") }
+        let out = lines.joined(separator: "\n")
+        if out != text { text = out; try text.write(to: info, atomically: true, encoding: .utf8) }
+        n += 1
+      }
+    }
+    return n
+  }
+
   /// Back to the game's rules, using preview.png.
   func useGamePreviewRules(_ item: ItemState) {
     run(item, "Switching preview rules") {
       item.project.options = Project.Options()
       try item.project.saveOptions()
       return "The preview follows the game's rules again (preview.png)."
+    }
+  }
+
+  // MARK: extra images and videos
+
+  /// Sends the queued image and video changes, if Steam still has the list
+  /// they were reviewed against, then reads the page back to confirm them.
+  func sendMedia(_ item: ItemState, reviewed: [SteamMedia], pending: PendingMedia) {
+    guard let wid = item.project.workshopID, !pending.isEmpty else { return }
+    run(item, "Checking the images and videos on Steam") {
+      for url in pending.images where NSImageRep(contentsOf: url) == nil {
+        throw HelperFailure(description: "\(url.lastPathComponent) can't be read as an image any more. Nothing was sent.")
+      }
+      try await self.fetchSteam(item)
+      guard let before = item.steam?.media, before == reviewed else {
+        throw HelperFailure(description: "The images and videos on Steam changed after you reviewed them, so nothing was sent. Check the list and send again.")
+      }
+      // Steam only adds at the end, so a new order means taking entries off
+      // and adding them back. Images come back from Steam's copy.
+      let (off, readd) = pending.plan(from: before)
+      let temp = FileManager.default.temporaryDirectory.appendingPathComponent("zwm-media-\(UUID().uuidString)")
+      defer { try? FileManager.default.removeItem(at: temp) }
+      var adds: [MediaAdd] = []
+      var expectedKeys: [String] = before.filter { !off.contains($0) }.map(\.value)
+      for m in readd {
+        if m.isVideo { adds.append(MediaAdd(video: m.value)); expectedKeys.append(m.value); continue }
+        item.busy = "Downloading \(m.label) from Steam to put it back in order"
+        guard let url = URL(string: m.value) else { throw HelperFailure(description: "\(m.label) has no download link. Nothing was sent.") }
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, NSImage(data: data) != nil else {
+          throw HelperFailure(description: "\(m.label) could not be downloaded from Steam, so nothing was sent.")
+        }
+        let name = m.fileName.isEmpty ? "image-\(m.index + 1).png" : m.fileName
+        let dir = temp.appendingPathComponent(String(adds.count))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent(name)
+        try data.write(to: file)
+        adds.append(MediaAdd(image: file.path))
+        expectedKeys.append(name)
+      }
+      adds += pending.images.map { MediaAdd(image: $0.path) } + pending.videos.map { MediaAdd(video: $0) }
+      expectedKeys += pending.images.map(\.lastPathComponent) + pending.videos
+
+      var update = Steam.Update(id: wid, changeNote: "")
+      if !off.isEmpty { update.removeMedia = off.map(\.index) }
+      if !adds.isEmpty { update.addMedia = adds }
+      item.busy = "Sending images and videos to Steam"
+      let legal = self.legalNote(try await self.helper(["submit"], input: try JSONEncoder().encode(update), progress: self.progressSetter(item)))
+      // Steam has it now; sending the same queue again would add duplicates.
+      item.pendingMedia = PendingMedia()
+
+      let expected = expectedKeys.count
+      var problem = ""
+      item.busy = "Confirming the images and videos on Steam"
+      for attempt in 1...3 {
+        if attempt > 1 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+        do { try await self.fetchSteam(item) } catch { problem = "Steam could not be read: \(error)"; continue }
+        let now = item.steam?.media ?? []
+        // Re-uploaded images get new links, so those are matched by file name.
+        let keysNow = now.map { m in expectedKeys.contains(m.value) || m.isVideo ? m.value : m.fileName }
+        if now.count != expected {
+          problem = "Steam lists \(now.count), expected \(expected)."
+        } else if keysNow != expectedKeys {
+          problem = "The order on Steam isn't the one that was sent: " + keysNow.joined(separator: ", ") + "."
+        } else { problem = "" }
+        if problem.isEmpty { break }
+      }
+      if !problem.isEmpty {
+        throw HelperFailure(description: "Steam accepted the change, but it could not be confirmed. \(problem) Check Steam again in a minute.")
+      }
+      var lines = ["Images and videos updated on Steam and confirmed at \(Self.time())."]
+      if !pending.images.isEmpty { lines.append("• Added \(pending.images.count) image\(pending.images.count == 1 ? "" : "s")") }
+      if !pending.videos.isEmpty { lines.append("• Added \(pending.videos.count) video\(pending.videos.count == 1 ? "" : "s")") }
+      if !pending.remove.isEmpty { lines.append("• Removed \(pending.remove.count)") }
+      if pending.order != nil { lines.append("• Changed the order") }
+      if let legal { lines.append(legal) }
+      return lines.joined(separator: "\n")
     }
   }
 

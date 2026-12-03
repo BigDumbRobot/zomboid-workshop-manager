@@ -169,7 +169,12 @@ struct CheckResult {
   var warnings: [String] = []
   var excluded: [String] = []
   var modIDs: [String] = []
+  /// Mod ids from require= lines in mod.info, not counting this project's own.
+  var requires: [String] = []
   var mapFolders: [String] = []
+
+  /// Required mods that are this project's own mods don't count.
+  var requiredElsewhere: [String] { requires.filter { !modIDs.contains($0) } }
 
   mutating func fail(_ text: String, fix: String) { errors.append(UploadProblem(text: text, fix: fix)) }
 }
@@ -393,6 +398,12 @@ final class Project: Identifiable {
                 r.fail("\(mod.lastPathComponent)/\(name)/mod.info has no id= line.", fix: "Open this mod.info in a text editor and add a line such as id=MyModID.")
               } else if !r.modIDs.contains(modID) {
                 r.modIDs.append(modID)
+              }
+              if let req = text.components(separatedBy: .newlines).first(where: { $0.hasPrefix("require=") }) {
+                for part in req.dropFirst(8).split(separator: ",") {
+                  let id = part.replacingOccurrences(of: "\\", with: "").trimmingCharacters(in: .whitespaces)
+                  if !id.isEmpty, !r.requires.contains(id) { r.requires.append(id) }
+                }
               }
             }
             let maps = sub.appendingPathComponent("media/maps")

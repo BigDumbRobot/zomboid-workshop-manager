@@ -13,6 +13,7 @@ final class GifMaker: ObservableObject {
   @Published var loadError: String?
   @Published var actors: [Actor] = []
   @Published var props: [Prop] = []
+  @Published var texts: [TextOverlay] = [] { didSet { stage.texts = texts } }
   /// Layer order of every character and prop, front first. The background is always behind.
   @Published var order: [UUID] = []
   @Published var settings = StageSettings()
@@ -72,7 +73,7 @@ final class GifMaker: ObservableObject {
 
   /// Back to a fresh scene with one zombie.
   func reset() {
-    actors = []; props = []; order = []
+    actors = []; props = []; order = []; texts = []
     settings = StageSettings()
     size = 256; fps = 15; autoLength = true; seconds = 2; limitSize = true
     status = nil
@@ -228,6 +229,34 @@ final class GifMaker: ObservableObject {
     }
   }
 
+  /// Saves the frame now showing as the project's preview.png (512) and each mod's poster.png (256).
+  func setStill(store: Store, item: ItemState) {
+    guard let preview = stage.frame(size: 512), let poster = stage.frame(size: 256) else { status = "Couldn't render the frame."; return }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("zwm-still-\(UUID().uuidString).png")
+    do {
+      try Self.png(preview, to: url)
+      store.choosePreview(item, from: url, steamRules: false)
+      let n = try store.writePosters(item, Self.pngData(poster))
+      status = "Set this frame as preview.png and as poster.png in \(n) mod folder\(n == 1 ? "" : "s")."
+    } catch { status = "Saving the frame failed: \(error.localizedDescription)" }
+  }
+
+  static func pngData(_ cg: CGImage) throws -> Data {
+    guard let d = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+      throw NSError(domain: "PNG", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not make the PNG."])
+    }
+    return d
+  }
+  static func png(_ cg: CGImage, to url: URL) throws { try pngData(cg).write(to: url, options: .atomic) }
+
+  func saveStill() {
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.png]
+    panel.nameFieldStringValue = "frame.png"
+    guard panel.runModal() == .OK, let url = panel.url, let cg = stage.frame(size: size) else { return }
+    do { try Self.png(cg, to: url); status = "Saved \(url.lastPathComponent)." } catch { status = "Saving failed: \(error.localizedDescription)" }
+  }
+
   private func export(_ work: @escaping () throws -> GifStage.ExportResult, done: @escaping (GifStage.ExportResult) -> String) {
     busy = true
     status = "Rendering…"
@@ -257,6 +286,7 @@ struct GifMakerView: View {
           SceneSidebar(maker: maker, assets: a).frame(minWidth: 250, idealWidth: 270, maxWidth: 340)
           VStack(spacing: 0) {
             StageView(maker: maker)
+              .overlay(TextOverlayPreview(texts: maker.texts))
               .aspectRatio(1, contentMode: .fit)
               .frame(maxWidth: .infinity, maxHeight: .infinity)
               .background(Color.black.opacity(0.85))
@@ -374,8 +404,13 @@ struct ExportBar: View {
         Toggle("Keep under 1 MB (Steam's limit)", isOn: $maker.limitSize)
         Spacer()
         if maker.busy { ProgressView().controlSize(.small) }
+        Button("Save Frame…") { maker.saveStill() }.disabled(maker.busy)
+          .help("Save the frame now showing as a PNG. Pause first to pick it.")
         Button("Save GIF…") { maker.saveGIF() }.disabled(maker.busy)
         if let t = target {
+          Button("Use Frame as Preview and Poster") { maker.setStill(store: store, item: t) }
+            .disabled(maker.busy)
+            .help("Pause on the frame you want. Saves it as preview.png (512×512) and as poster.png (256×256) in each mod folder, with poster=poster.png in mod.info.")
           Button("Use as Preview for \(t.project.page.title.isEmpty ? t.project.id : t.project.page.title)") {
             maker.setPreview(store: store, item: t)
           }
@@ -420,6 +455,9 @@ struct SceneSidebar: View {
                 ?? (maker.settings.photo != nil ? "Background: photo" : "Background: \(maker.settings.ground.label.lowercased())"),
                 systemImage: "photo.on.rectangle")
             .foregroundStyle(.secondary)
+            .contextMenu {
+              if maker.settings.photo != nil { Button("Remove Photo") { maker.settings.photo = nil } }
+            }
             .selectionDisabled()
         } header: {
           Text("Layers (front at the top, drag to reorder)")
@@ -461,12 +499,53 @@ struct SceneSidebar: View {
   }
 }
 
+/// The text overlays as they will look, over the live stage.
+struct TextOverlayPreview: View {
+  var texts: [TextOverlay]
+  var body: some View {
+    GeometryReader { g in
+      ForEach(texts.filter { !$0.text.isEmpty }) { t in
+        Text(t.text)
+          .font(.system(size: max(4, g.size.height * t.size) / 1.2, weight: t.bold ? .heavy : .regular))
+          .foregroundStyle(Color(nsColor: t.color.ns))
+          .shadow(color: t.outline ? .black : .clear, radius: 0, x: 1, y: 1)
+          .shadow(color: t.outline ? .black : .clear, radius: 0, x: -1, y: -1)
+          .fixedSize()
+          .position(x: g.size.width * t.x, y: g.size.height * t.y)
+      }
+    }
+    .allowsHitTesting(false)
+  }
+}
+
+struct TextOverlaySection: View {
+  @ObservedObject var maker: GifMaker
+  var body: some View {
+    Section("Text") {
+      ForEach($maker.texts) { $t in
+        TextField("Text", text: $t.text)
+        HStack { Text("Across"); Slider(value: $t.x, in: 0...1) }
+        HStack { Text("Down"); Slider(value: $t.y, in: 0...1) }
+        HStack { Text("Size"); Slider(value: $t.size, in: 0.03...0.3) }
+        HStack {
+          ColorPicker("Colour", selection: Binding(get: { Color(nsColor: t.color.ns) }, set: { t.color = RGB(NSColor($0)) }), supportsOpacity: false)
+          Toggle("Bold", isOn: $t.bold)
+          Toggle("Outline", isOn: $t.outline)
+          Button(role: .destructive) { maker.texts.removeAll { $0.id == t.id } } label: { Image(systemName: "trash") }
+        }
+      }
+      Button { maker.texts.append(TextOverlay()) } label: { Label("Add Text", systemImage: "textformat") }
+    }
+  }
+}
+
 struct SceneSettingsForm: View {
   @ObservedObject var maker: GifMaker
   @Binding var settings: StageSettings
 
   var body: some View {
     Form {
+      TextOverlaySection(maker: maker)
       Section("Camera") {
         Group {
           HStack {
@@ -513,6 +592,7 @@ struct SceneSettingsForm: View {
           LabeledContent("Photo") {
             Button(photo.lastPathComponent) { maker.choosePhoto() }.lineLimit(1).truncationMode(.middle)
           }
+          Button(role: .destructive) { settings.photo = nil } label: { Label("Remove Photo", systemImage: "xmark.circle") }
           Toggle("Shadows on the photo", isOn: $settings.photoShadows)
         } else {
           Picker("Ground", selection: $settings.ground) { ForEach(Ground.allCases) { Text($0.label).tag($0) } }

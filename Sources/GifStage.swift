@@ -82,6 +82,17 @@ struct Prop: Identifiable, Hashable {
   var isImage: Bool { if case .image = source { return true }; return false }
 }
 
+/// Words drawn over every frame. Position and size are fractions of the picture.
+struct TextOverlay: Identifiable, Hashable {
+  var id = UUID()
+  var text = "Your Mod"
+  var x = 0.5, y = 0.12               // centre, from the top-left
+  var size = 0.1                      // letter height, as a share of the picture
+  var color = RGB.white
+  var bold = true
+  var outline = true
+}
+
 enum Ground: String, CaseIterable, Identifiable {
   case grass, dirt, asphalt, concrete, wood, snow, none
   var id: String { rawValue }
@@ -172,6 +183,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
   private let lock = NSLock()
   private(set) var assets: GameAssets?
   var playing = true
+  var texts: [TextOverlay] = []
   private var clockStart: TimeInterval?
   private var pausedAt: Double = 0
 
@@ -259,6 +271,9 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     } else if let u = s.photo {
       backdrop = photoCache?.0 == u ? photoCache!.1 : Self.squarePhoto(u).map { photoCache = (u, $0); return $0 }
     }
+    // SceneKit can keep showing an old picture when it's swapped for a colour, so clear it first.
+    scene.background.contents = nil
+    scene.background.contentsTransform = SCNMatrix4Identity
     scene.background.contents = backdrop ?? (s.background ?? s.lighting.sky).ns
     scene.background.contentsTransform = backdropTransform
     let hasBackdrop = s.setting != nil || (s.photo != nil && backdrop != nil)
@@ -547,7 +562,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
         for i in 0..<count {
           pose(at: seconds * Double(i) / Double(count))
           let img = renderer.snapshot(atTime: Double(i) / Double(fps), with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
-          if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) { frames.append(cg) }
+          if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) { frames.append(Self.stamp(cg, texts)) }
           progress(Double(i + 1) / Double(count))
         }
         renderedAt = (fps, size)
@@ -575,6 +590,38 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
       throw NSError(domain: "GIF", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not write the GIF."])
     }
     return data as Data
+  }
+
+  /// The frame now showing (paused, or wherever playback is), with its text, as a square image.
+  func frame(size: Int) -> CGImage? {
+    finishBackdrop()
+    let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+    r.scene = scene; r.pointOfView = camera
+    pose(at: pausedAt)
+    let img = r.snapshot(atTime: 0, with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
+    return img.cgImage(forProposedRect: nil, context: nil, hints: nil).map { Self.stamp($0, texts) }
+  }
+
+  /// Draws text over one frame.
+  static func stamp(_ cg: CGImage, _ texts: [TextOverlay]) -> CGImage {
+    let shown = texts.filter { !$0.text.isEmpty }
+    guard !shown.isEmpty, let ctx = CGContext(data: nil, width: cg.width, height: cg.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cg }
+    let w = CGFloat(cg.width), h = CGFloat(cg.height)
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    for t in shown {
+      let font = NSFont.systemFont(ofSize: max(4, h * t.size), weight: t.bold ? .heavy : .regular)
+      var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: t.color.ns]
+      if t.outline { attrs[.strokeColor] = NSColor.black; attrs[.strokeWidth] = -4.0 }
+      let str = NSAttributedString(string: t.text, attributes: attrs)
+      let b = str.size()
+      str.draw(at: NSPoint(x: w * t.x - b.width / 2, y: h * (1 - t.y) - b.height / 2))
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    return ctx.makeImage() ?? cg
   }
 
   func snapshot(size: Int) -> NSImage {

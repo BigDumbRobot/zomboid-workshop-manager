@@ -21,9 +21,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     -> UNNotificationPresentationOptions { [.banner, .sound] }
 
   func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-    let wid = response.notification.request.content.userInfo["workshopID"] as? String
+    let info = response.notification.request.content.userInfo
+    let wid = info["workshopID"] as? String
+    let link = (info["openURL"] as? String).flatMap(URL.init(string:))
     await MainActor.run {
       if let wid { self.store?.select(workshopID: wid) }
+      // Comment notifications open the comments on Steam as well as the app.
+      if let link { NSWorkspace.shared.open(link) }
       NSApp.activate(ignoringOtherApps: true)
     }
   }

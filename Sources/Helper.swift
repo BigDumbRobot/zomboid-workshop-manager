@@ -43,6 +43,11 @@ enum Helper {
         guard let id = args.dropFirst().first.flatMap({ UInt64($0) }) else { throw SteamError.message("missing id") }
         try steam.deleteItem(id)
         emit(["result": ["deleted": String(id)]])
+      case "addDependency", "removeDependency":
+        let ids = args.dropFirst().compactMap { UInt64($0) }
+        guard ids.count == 2 else { throw SteamError.message("needs a parent and a child id") }
+        try steam.dependency(ids[0], ids[1], add: op == "addDependency")
+        emit(["result": ["done": true]])
       case "submit":
         let input = FileHandle.standardInput.readDataToEndOfFile()
         let update = try JSONDecoder().decode(Steam.Update.self, from: input)
