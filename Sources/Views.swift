@@ -11,13 +11,37 @@ struct ContentView: View {
 
   var body: some View {
     NavigationSplitView {
-      List(selection: $store.selection) {
-        ForEach(store.items) { item in
-          ProjectRow(item: item).tag(item.id)
+      // Not a List: rows grow when their status lines change, and List keeps
+      // the old row heights, which cut off the last project. A stack measures
+      // every row each time. The footer sits below it, not over it.
+      VStack(spacing: 0) {
+        ScrollViewReader { scroller in
+          ScrollView {
+            VStack(spacing: 2) {
+              ForEach(store.items) { item in
+                ProjectRow(item: item)
+                  .padding(.horizontal, 8).padding(.vertical, 4)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(store.selection == item.id ? Color.accentColor.opacity(0.22) : .clear,
+                              in: RoundedRectangle(cornerRadius: 6))
+                  .contentShape(Rectangle())
+                  .onTapGesture { store.selection = item.id }
+                  .id(item.id)
+              }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+          }
+          .focusable()
+          .focusEffectDisabled()
+          .onMoveCommand { dir in
+            guard dir == .up || dir == .down, !store.items.isEmpty else { return }
+            let i = store.items.firstIndex { $0.id == store.selection } ?? -1
+            let next = min(max(i + (dir == .down ? 1 : -1), 0), store.items.count - 1)
+            store.selection = store.items[next].id
+            withAnimation { scroller.scrollTo(store.items[next].id) }
+          }
         }
-      }
-      .navigationSplitViewColumnWidth(min: 240, ideal: 280)
-      .safeAreaInset(edge: .bottom) {
+        Divider()
         HStack {
           if store.refreshing { ProgressView().controlSize(.small) }
           Text(store.lastRefresh.map { "Checked Steam \($0.formatted(date: .omitted, time: .shortened))" } ?? "Not checked yet")
@@ -26,6 +50,7 @@ struct ContentView: View {
         }
         .padding(8)
       }
+      .navigationSplitViewColumnWidth(min: 240, ideal: 280)
     } detail: {
       if let id = store.selection, let item = store.items.first(where: { $0.id == id }) {
         ProjectDetail(item: item).id(item.id)

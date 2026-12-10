@@ -97,6 +97,14 @@ struct UploadSheet: View {
   /// Nothing is chosen for you.
   @State private var choices: [PageField: Version] = [:]
   @FocusState private var notesFocused: Bool
+  @State private var previewFixed = false
+
+  /// The preview is over Steam's (or the game's) size limit and can be shrunk here.
+  var previewTooBig: Bool {
+    let url = item.project.preview
+    guard FileManager.default.fileExists(atPath: url.path), let i = MediaFit.info(url) else { return false }
+    return item.project.options.steamPreviewRules ? MediaFit.problem(url) != nil : i.bytes > 1_024_000
+  }
 
   init(item: ItemState, review: UploadReview) {
     self.item = item
@@ -140,6 +148,17 @@ struct UploadSheet: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         ForEach(review.problems, id: \.self) { ProblemRow(problem: $0) }
+        if previewTooBig {
+          Divider()
+          Text("Fix the preview image").font(.headline)
+          FitMediaRow(url: item.project.preview) { fixed in
+            store.choosePreview(item, from: fixed, steamRules: !Store.meetsGameRules(fixed))
+            previewFixed = true
+          }
+          if previewFixed {
+            Label("A smaller copy is now the preview. Click Check Again.", systemImage: "checkmark.circle").foregroundStyle(.green)
+          }
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }

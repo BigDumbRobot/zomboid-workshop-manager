@@ -19,7 +19,9 @@ final class GifMaker: ObservableObject {
   @Published var settings = StageSettings()
   @Published var selection: UUID?
   @Published var playing = true
-  @Published var size = 256
+  @Published var size = 512
+  /// Size of saved PNG frames.
+  @Published var frameSize = 1024
   @Published var fps = 15
   @Published var autoLength = true
   @Published var seconds = 2.0
@@ -75,7 +77,7 @@ final class GifMaker: ObservableObject {
   func reset() {
     actors = []; props = []; order = []; texts = []
     settings = StageSettings()
-    size = 256; fps = 15; autoLength = true; seconds = 2; limitSize = true
+    size = 512; frameSize = 1024; fps = 15; autoLength = true; seconds = 2; limitSize = true
     status = nil
     playing = true
     addActor(.maleZombie, randomOutfit: true)
@@ -253,7 +255,7 @@ final class GifMaker: ObservableObject {
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.png]
     panel.nameFieldStringValue = "frame.png"
-    guard panel.runModal() == .OK, let url = panel.url, let cg = stage.frame(size: size) else { return }
+    guard panel.runModal() == .OK, let url = panel.url, let cg = stage.frame(size: frameSize) else { return }
     do { try Self.png(cg, to: url); status = "Saved \(url.lastPathComponent)." } catch { status = "Saving failed: \(error.localizedDescription)" }
   }
 
@@ -388,8 +390,9 @@ struct ExportBar: View {
       HStack {
         Button { maker.playing.toggle() } label: { Image(systemName: maker.playing ? "pause.fill" : "play.fill") }
           .help(maker.playing ? "Pause the preview" : "Play the preview")
-        Picker("Size", selection: $maker.size) { ForEach([192, 256, 384, 512], id: \.self) { Text("\($0) px").tag($0) } }
+        Picker("Size", selection: $maker.size) { ForEach([192, 256, 384, 512, 768, 1024], id: \.self) { Text("\($0) px").tag($0) } }
           .fixedSize()
+          .help("GIF size. Large GIFs often go over Steam's 1 MB limit; with Keep under 1 MB on, the frame rate and then the size are lowered to fit.")
         Picker("Frame rate", selection: $maker.fps) { ForEach([8, 10, 12, 15, 20, 24, 30], id: \.self) { Text("\($0) fps").tag($0) } }
           .fixedSize()
         Toggle("One loop", isOn: $maker.autoLength)
@@ -404,6 +407,9 @@ struct ExportBar: View {
         Toggle("Keep under 1 MB (Steam's limit)", isOn: $maker.limitSize)
         Spacer()
         if maker.busy { ProgressView().controlSize(.small) }
+        Picker("Frame", selection: $maker.frameSize) { ForEach([512, 768, 1024, 2048], id: \.self) { Text("\($0) px").tag($0) } }
+          .fixedSize()
+          .help("Size of the PNG that Save Frame… makes")
         Button("Save Frame…") { maker.saveStill() }.disabled(maker.busy)
           .help("Save the frame now showing as a PNG. Pause first to pick it.")
         Button("Save GIF…") { maker.saveGIF() }.disabled(maker.busy)

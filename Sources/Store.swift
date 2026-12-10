@@ -953,6 +953,9 @@ final class Store: ObservableObject {
       for url in pending.images where NSImageRep(contentsOf: url) == nil {
         throw HelperFailure(description: "\(url.lastPathComponent) can't be read as an image any more. Nothing was sent.")
       }
+      for url in pending.images {
+        if let p = MediaFit.problem(url) { throw HelperFailure(description: "\(p) Nothing was sent. Click Send to Steam… to make it fit.") }
+      }
       try await self.fetchSteam(item)
       guard let before = item.steam?.media, before == reviewed else {
         throw HelperFailure(description: "The images and videos on Steam changed after you reviewed them, so nothing was sent. Check the list and send again.")

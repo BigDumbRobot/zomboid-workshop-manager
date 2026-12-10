@@ -332,7 +332,7 @@ final class Project: Identifiable {
     } else if options.steamPreviewRules {
       // Steam: PNG, JPG or GIF under 1 MB, any size.
       let size = (try? fm.attributesOfItem(atPath: preview.path)[.size] as? Int) ?? 0
-      if size >= 1_048_576 { r.fail("\(options.preview) is \(size / 1024) KB. Steam allows less than 1 MB.", fix: "Make the image smaller, or pick another with Choose Preview Image… in the top bar.") }
+      if size >= MediaFit.limit { r.fail("\(options.preview) is \(MediaFit.kb(size)). Steam needs it under 1 MB.", fix: "Click Reduce Size or Reduce Quality below, or pick another with Choose Preview Image… in the top bar.") }
       if !["png", "jpg", "jpeg", "gif"].contains(preview.pathExtension.lowercased()) {
         r.fail("\(options.preview): Steam previews must be PNG, JPG or GIF.", fix: "Pick a PNG, JPG or GIF with Choose Preview Image… in the top bar.")
       }
@@ -340,7 +340,7 @@ final class Project: Identifiable {
     } else {
       // Game: PNG, at most 1,024,000 bytes, square 256 or 512 px.
       let size = (try? fm.attributesOfItem(atPath: preview.path)[.size] as? Int) ?? 0
-      if size > 1_024_000 { r.fail("preview.png is \(size / 1024) KB. The game allows at most 1000 KB.", fix: "Make the image smaller, or pick another with Choose Preview Image… in the top bar.") }
+      if size > 1_024_000 { r.fail("preview.png is \(size / 1024) KB. The game allows at most 1000 KB.", fix: "Click Reduce Size or Reduce Quality below (it then follows Steam's rules), or pick another with Choose Preview Image… in the top bar.") }
       if let rep = NSImageRep(contentsOf: preview) {
         let w = rep.pixelsWide, h = rep.pixelsHigh
         if w != h || (w != 256 && w != 512) { r.fail("preview.png is \(w)×\(h). It must be 256×256 or 512×512.", fix: "Resize it, or pick it again with Choose Preview Image… in the top bar. Images of other sizes then use Steam's rules.") }

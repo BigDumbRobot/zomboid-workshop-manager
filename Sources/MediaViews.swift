@@ -65,6 +65,7 @@ struct MediaBox: View {
   @State private var videoError: String?
   /// What was on Steam and queued when the confirmation opened.
   @State private var review: (shown: [SteamMedia], pending: PendingMedia)?
+  @State private var fitting = false
 
   private let columns = [GridItem(.adaptive(minimum: 170, maximum: 220), spacing: 12)]
   var pending: PendingMedia { item.pendingMedia }
@@ -93,6 +94,7 @@ struct MediaBox: View {
     } label: {
       Label("Images and Videos", systemImage: "photo.on.rectangle")
     }
+    .sheet(isPresented: $fitting) { FitMediaSheet(item: item) { fitting = false } }
     .alert("Change images and videos on Steam?", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } })) {
       Button("Send to Steam") {
         if let r = review { store.sendMedia(item, reviewed: r.shown, pending: r.pending) }
@@ -128,7 +130,8 @@ struct MediaBox: View {
   }
 
   func newImageTile(_ url: URL) -> some View {
-    tile(caption: url.lastPathComponent, badge: ("New", .blue), video: false) {
+    let tooBig = MediaFit.problem(url) != nil
+    return tile(caption: url.lastPathComponent, badge: tooBig ? ("Too big for Steam", .red) : ("New", .blue), video: false) {
       if let image = NSImage(contentsOf: url) { Image(nsImage: image).resizable().scaledToFill() }
       else { Color.secondary.opacity(0.15) }
     } action: {
@@ -179,7 +182,11 @@ struct MediaBox: View {
         Button("Add Video") { addVideo() }.disabled(videoText.trimmingCharacters(in: .whitespaces).isEmpty)
         Spacer()
         Button("Discard Changes") { item.pendingMedia = PendingMedia() }.disabled(pending.isEmpty)
-        Button("Send to Steam…") { review = (item.steam?.media ?? [], pending) }
+        Button("Send to Steam…") {
+          // Steam refuses files of 1 MB or more: make them fit before anything is sent.
+          if pending.images.contains(where: { MediaFit.problem($0) != nil }) { fitting = true }
+          else { review = (item.steam?.media ?? [], pending) }
+        }
           .tint(.orange).buttonStyle(.borderedProminent)
           .disabled(pending.isEmpty || item.steam == nil)
       }
@@ -219,5 +226,83 @@ struct MediaBox: View {
     for url in panel.urls where !pending.images.contains(url) && NSImageRep(contentsOf: url) != nil {
       item.pendingMedia.images.append(url)
     }
+  }
+}
+
+/// One file that Steam would refuse, with buttons to make a smaller copy.
+/// `onFixed` gets the new file; the original is left alone.
+struct FitMediaRow: View {
+  var url: URL
+  var onFixed: (URL) -> Void
+  @State private var working = false
+  @State private var error: String?
+
+  var body: some View {
+    let info = MediaFit.info(url)
+    VStack(alignment: .leading, spacing: 4) {
+      Label(MediaFit.problem(url) ?? "\(url.lastPathComponent) is fine.", systemImage: "xmark.octagon").foregroundStyle(.red)
+      if let info {
+        Text("\(info.width)×\(info.height) px" + (info.frames > 1 ? ", \(info.frames) frames" : "") + ", \(MediaFit.kb(info.bytes))")
+          .font(.caption).foregroundStyle(.secondary).padding(.leading, 24)
+      }
+      HStack {
+        Button("Reduce Size") { fix(.size) }
+          .help("Make a copy with fewer pixels until it's under 1 MB. Keeps every frame.")
+        Button("Reduce Quality") { fix(.quality) }
+          .help(MediaFit.isGIF(url) ? "Make a copy with fewer frames (same length and size) until it's under 1 MB."
+                                    : "Make a JPG copy at full size with more compression until it's under 1 MB.")
+        if working { ProgressView().controlSize(.small) }
+      }
+      .disabled(working || info == nil)
+      .padding(.leading, 24)
+      if let error { Text(error).font(.caption).foregroundStyle(.red).padding(.leading, 24) }
+    }
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  func fix(_ way: MediaFit.Way) {
+    working = true
+    error = nil
+    let url = url
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = Result { try MediaFit.fit(url, way: way) }
+      DispatchQueue.main.async {
+        working = false
+        switch result {
+        case .success(let out): onFixed(out)
+        case .failure(let e): error = e.localizedDescription
+        }
+      }
+    }
+  }
+}
+
+/// Shown instead of the send confirmation when queued images are too big for Steam.
+struct FitMediaSheet: View {
+  @ObservedObject var item: ItemState
+  var close: () -> Void
+  var bad: [URL] { item.pendingMedia.images.filter { MediaFit.problem($0) != nil } }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("Some images are too big for Steam").font(.title2.bold())
+      Text("Steam only takes PNG, JPG or GIF files under 1 MB. Reduce the size or the quality of each one below before sending. Your original files aren't changed.")
+        .fixedSize(horizontal: false, vertical: true)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          ForEach(bad, id: \.self) { url in
+            FitMediaRow(url: url) { fixed in
+              if let i = item.pendingMedia.images.firstIndex(of: url) { item.pendingMedia.images[i] = fixed }
+            }
+          }
+          if bad.isEmpty { Label("All images fit now. Click Send to Steam… again.", systemImage: "checkmark.circle").foregroundStyle(.green) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .frame(minHeight: 120, maxHeight: 360)
+      HStack { Spacer(); Button(bad.isEmpty ? "Done" : "Close", action: close).keyboardShortcut(.defaultAction) }
+    }
+    .padding(20)
+    .frame(width: 560)
   }
 }

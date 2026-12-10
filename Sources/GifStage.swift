@@ -561,8 +561,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
         frames = []
         for i in 0..<count {
           pose(at: seconds * Double(i) / Double(count))
-          let img = renderer.snapshot(atTime: Double(i) / Double(fps), with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
-          if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) { frames.append(Self.stamp(cg, texts)) }
+          if let cg = Self.render(renderer, at: Double(i) / Double(fps), size: size) { frames.append(Self.stamp(cg, texts)) }
           progress(Double(i + 1) / Double(count))
         }
         renderedAt = (fps, size)
@@ -598,8 +597,16 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
     r.scene = scene; r.pointOfView = camera
     pose(at: pausedAt)
-    let img = r.snapshot(atTime: 0, with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
-    return img.cgImage(forProposedRect: nil, context: nil, hints: nil).map { Self.stamp($0, texts) }
+    return Self.render(r, at: 0, size: size).map { Self.stamp($0, texts) }
+  }
+
+  /// Renders at twice the size (up to 2048) and scales down smoothly, for clean
+  /// edges and fine detail. Always exactly `size`×`size` pixels.
+  static func render(_ r: SCNRenderer, at time: TimeInterval, size: Int) -> CGImage? {
+    let big = min(2048, size * 2)
+    let img = r.snapshot(atTime: time, with: CGSize(width: big, height: big), antialiasingMode: .multisampling4X)
+    guard let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+    return cg.width == size && cg.height == size ? cg : cg.resized(width: size, height: size)
   }
 
   /// Draws text over one frame.
