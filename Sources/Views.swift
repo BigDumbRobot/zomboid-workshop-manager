@@ -8,6 +8,8 @@ struct ContentView: View {
   @Environment(\.openWindow) private var openWindow
   @State private var confirmPullAll = false
   @State private var pullAllPlans: [String: SyncPlan] = [:]
+  /// Height of the project list, measured so the sidebar's scroll view follows rows that grow or shrink.
+  @State private var listHeight: CGFloat = 0
 
   var body: some View {
     NavigationSplitView {
@@ -30,6 +32,13 @@ struct ContentView: View {
               }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
+            // Each row redraws on its own when its status changes, and the
+            // scroll view doesn't notice, so it keeps the old height until a
+            // restart. Measure the stack here and give the scroll view that
+            // height, so any row growing or shrinking resizes it.
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+            .frame(height: listHeight > 0 ? listHeight : nil, alignment: .top)
           }
           .focusable()
           .focusEffectDisabled()
