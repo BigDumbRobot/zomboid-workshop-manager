@@ -183,7 +183,11 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
   private let lock = NSLock()
   private(set) var assets: GameAssets?
   var playing = true
-  var texts: [TextOverlay] = []
+  private var texts: [TextOverlay] = []
+  private var spans: [UUID: Span] = [:]
+  private var length = 2.0
+  /// The scene or timeline changed while paused, so the frame must be posed again.
+  private var stale = false
   private var clockStart: TimeInterval?
   private var pausedAt: Double = 0
 
@@ -247,6 +251,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
   /// `order` lists every actor and prop id, front first.
   func apply(actors: [Actor], props: [Prop], order: [UUID] = [], settings s: StageSettings) {
     lock.lock(); defer { lock.unlock() }
+    stale = true
     // lights, ground, camera
     let (sc, si) = s.lighting.sun, (ac, ai) = s.lighting.ambient
     sun.light!.color = sc.ns; sun.light!.intensity = si
@@ -435,20 +440,55 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
 
   func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
     if clockStart == nil { clockStart = time - pausedAt }
-    if playing { pose(at: time - clockStart!) } else { clockStart = time - pausedAt }
+    if playing { pose(at: time - clockStart!) } else {
+      clockStart = time - pausedAt
+      if stale { pose(at: pausedAt) }
+    }
   }
 
-  func setPlaying(_ on: Bool, now: Double? = nil) {
+  func setPlaying(_ on: Bool) {
     lock.lock(); defer { lock.unlock() }
-    if !on, let start = clockStart { pausedAt = CACurrentMediaTime() - start }
     playing = on
-    if let now { pausedAt = now; clockStart = nil }
+    clockStart = nil   // carry on from the frame that's showing
   }
 
-  func pose(at t: Double) {
+  /// The time showing now, in seconds from the start of the GIF.
+  var now: Double { lock.lock(); defer { lock.unlock() }; return pausedAt }
+
+  func seek(_ t: Double) {
     lock.lock(); defer { lock.unlock() }
     pausedAt = t
-    for r in rigs.values { r.pose(at: t) }
+    clockStart = nil
+    stale = true
+  }
+
+  func setTimeline(length: Double, spans: [UUID: Span], texts: [TextOverlay]) {
+    lock.lock(); defer { lock.unlock() }
+    self.length = max(0.1, length)
+    self.spans = spans
+    self.texts = texts
+    stale = true
+  }
+
+  /// Shows the GIF at a time: layers outside their span are hidden, and a
+  /// character's animation starts when it comes in. Times past the end loop.
+  func pose(at time: Double) {
+    lock.lock(); defer { lock.unlock() }
+    let t = max(0, time).truncatingRemainder(dividingBy: length)
+    pausedAt = t
+    stale = false
+    for (id, r) in rigs {
+      let s = spans[id] ?? .whole
+      r.node.isHidden = !s.shows(at: t, in: length)
+      if !r.node.isHidden { r.pose(at: t - s.times(in: length).start) }
+    }
+    for (id, p) in propNodes { p.1.isHidden = !(spans[id] ?? .whole).shows(at: t, in: length) }
+  }
+
+  /// The texts in the frame that was posed last.
+  private var textsNow: [TextOverlay] {
+    lock.lock(); defer { lock.unlock() }
+    return texts.filter { (spans[$0.id] ?? .whole).shows(at: pausedAt, in: length) }
   }
 
   /// Length of the longest animation, for a seamless loop.
@@ -550,7 +590,8 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     finishBackdrop()
     let wasPlaying = playing
     playing = false
-    defer { playing = wasPlaying }
+    let shownAt = now
+    defer { seek(shownAt); playing = wasPlaying }
 
     var fps = fps, size = size
     var frames: [CGImage] = []
@@ -561,7 +602,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
         frames = []
         for i in 0..<count {
           pose(at: seconds * Double(i) / Double(count))
-          if let cg = Self.render(renderer, at: Double(i) / Double(fps), size: size) { frames.append(Self.stamp(cg, texts)) }
+          if let cg = Self.render(renderer, at: Double(i) / Double(fps), size: size) { frames.append(Self.stamp(cg, textsNow)) }
           progress(Double(i + 1) / Double(count))
         }
         renderedAt = (fps, size)
@@ -597,7 +638,7 @@ final class GifStage: NSObject, SCNSceneRendererDelegate {
     let r = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
     r.scene = scene; r.pointOfView = camera
     pose(at: pausedAt)
-    return Self.render(r, at: 0, size: size).map { Self.stamp($0, texts) }
+    return Self.render(r, at: 0, size: size).map { Self.stamp($0, textsNow) }
   }
 
   /// Renders at twice the size (up to 2048) and scales down smoothly, for clean

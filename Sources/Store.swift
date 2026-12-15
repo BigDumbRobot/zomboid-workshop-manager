@@ -80,7 +80,7 @@ final class ItemState: ObservableObject, Identifiable {
     if !unsaved.isEmpty {
       out.append(UploadProblem(
         text: "These page edits aren't saved: \(unsaved.map(\.rawValue).joined(separator: ", ")).",
-        fix: "In the Page section, click Save to workshop.txt to keep them or Discard Changes to drop them."))
+        fix: "In the Details tab, click Save to workshop.txt to keep them or Discard Changes to drop them."))
     }
     // When the descriptions differ, the one that gets chosen is checked instead.
     if steamPage.map({ project.page.same(.description, as: $0) }) ?? true, let p = lengthProblem(project.page) { out.append(p) }
@@ -94,7 +94,7 @@ final class ItemState: ObservableObject, Identifiable {
     guard over > 0 else { return nil }
     return UploadProblem(
       text: "The description is \(over) bytes too long with the ID lines, so Steam could cut them off.",
-      fix: "Shorten the description in the Page section, then click Save to workshop.txt.")
+      fix: "Shorten the description in the Details tab, then click Save to workshop.txt.")
   }
 
   /// What stops this page, made from the chosen versions, from being uploaded.
@@ -195,8 +195,13 @@ final class ItemState: ObservableObject, Identifiable {
 @MainActor
 final class Store: ObservableObject {
   @Published var items: [ItemState] = []
-  /// The mod the GIF Maker sets the preview for.
-  @Published var gifTarget: String?
+  /// The open tab. It stays the same when another mod is selected.
+  @Published var tab: ModTab = UserDefaults.standard.string(forKey: "modTab").flatMap(ModTab.init) ?? .engagement {
+    didSet { UserDefaults.standard.set(tab.rawValue, forKey: "modTab") }
+  }
+  /// One scene for the whole app, so it's still there after switching tabs or mods.
+  lazy var gifMaker = GifMaker()
+  lazy var comments = CommentCenter(directory: supportDir)
   @Published var selection: String?
   @Published var lastRefresh: Date?
   @Published var refreshing = false
@@ -396,7 +401,7 @@ final class Store: ObservableObject {
       lastRefresh = Date()
       notifySteamEdits()
       notifyIDProblems()
-      notifyComments()
+      await syncComments()
     } catch {
       globalError = "\(error)"
     }
@@ -439,24 +444,30 @@ final class Store: ObservableObject {
     saveJSON(notified, notifiedFile)
   }
 
-  /// One notification when an item's comment count goes up. The first check
-  /// of an item only records its count.
-  private func notifyComments() {
-    var notified = loadJSON(notifiedFile, as: [String: String].self) ?? [:]
+  /// Reads the comments of every item whose comment count changed, and sends
+  /// one notification per item with new ones. Your own comments don't count.
+  private func syncComments() async {
     for item in items {
-      guard let wid = item.project.workshopID, item.steam?.result == 1,
-            let count = item.steam?.stats?["comments"] else { continue }
-      let key = "comments-\(wid)"
-      defer { notified[key] = String(count) }
-      guard let last = notified[key].flatMap(UInt64.init), count > last else { continue }
-      let n = count - last
+      guard let wid = item.project.workshopID, item.steam?.result == 1, let count = item.steam?.stats?["comments"],
+            comments.needsLoad(wid, count: Int(count)) else { continue }
+      // A failed read is tried again at the next check.
+      guard let new = try? await comments.load(item, statCount: Int(count)), let latest = new.first else { continue }
       let content = UNMutableNotificationContent()
-      content.title = "New comment\(n == 1 ? "" : "s") on the Workshop"
-      content.body = "\(item.project.page.title): \(n) new comment\(n == 1 ? "" : "s")."
-      content.userInfo = ["workshopID": wid, "openURL": "https://steamcommunity.com/sharedfiles/filedetails/comments/\(wid)"]
-      UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
+      content.title = new.count == 1 ? "New comment from \(latest.author)" : "\(new.count) new comments"
+      content.subtitle = item.project.page.title
+      content.body = RichText.runs(latest.html).map { $0.spoiler ? "(spoiler)" : $0.text }.joined()
+      content.userInfo = ["workshopID": wid, "tab": ModTab.engagement.rawValue]
+      _ = try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "comments-\(wid)", content: content, trigger: nil))
     }
-    saveJSON(notified, notifiedFile)
+  }
+
+  func pickPreview(_ item: ItemState) {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.png, .jpeg, .gif]
+    panel.message = "Best: a square PNG, 256×256 or 512×512, at most 1000 KB. Other PNG, JPG or GIF images under 1 MB use Steam's rules."
+    if panel.runModal() == .OK, let url = panel.url {
+      choosePreview(item, from: url, steamRules: !Store.meetsGameRules(url))
+    }
   }
 
   func select(workshopID: String) {

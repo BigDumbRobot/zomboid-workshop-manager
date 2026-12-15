@@ -3,9 +3,21 @@ import ServiceManagement
 import SwiftUI
 import WebKit
 
+enum ModTab: String, CaseIterable, Identifiable {
+  case engagement = "Engagement", details = "Details", media = "Media", gifMaker = "GIF Maker"
+  var id: String { rawValue }
+  var symbol: String {
+    switch self {
+    case .engagement: return "chart.xyaxis.line"
+    case .details: return "doc.text"
+    case .media: return "photo.on.rectangle"
+    case .gifMaker: return "film.stack"
+    }
+  }
+}
+
 struct ContentView: View {
   @EnvironmentObject var store: Store
-  @Environment(\.openWindow) private var openWindow
   @State private var confirmPullAll = false
   @State private var pullAllPlans: [String: SyncPlan] = [:]
   /// Height of the project list, measured so the sidebar's scroll view follows rows that grow or shrink.
@@ -17,6 +29,7 @@ struct ContentView: View {
       // the old row heights, which cut off the last project. A stack measures
       // every row each time. The footer sits below it, not over it.
       VStack(spacing: 0) {
+        TotalSubscribers(histories: store.items.compactMap { $0.project.workshopID }.map(store.history.snapshots))
         ScrollViewReader { scroller in
           ScrollView {
             VStack(spacing: 2) {
@@ -82,10 +95,6 @@ struct ContentView: View {
         }
       }
       ToolbarItem {
-        Button { openWindow(id: "gif-maker") } label: { Label("GIF Maker", systemImage: "film.stack") }
-          .help("Make an animated preview from Project Zomboid's characters, clothes and animations")
-      }
-      ToolbarItem {
         Button { Task { await store.refreshSteam() } } label: { Label("Check Steam", systemImage: "arrow.clockwise") }
           .disabled(store.refreshing)
           .help("Check every project against Steam now")
@@ -96,7 +105,7 @@ struct ContentView: View {
     .onOpenURL { url in
       // zomboid-workshop-manager://item/<workshop id>  or  zomboid-workshop-manager://gif-maker
       if url.host == "item", let wid = url.pathComponents.dropFirst().first { store.select(workshopID: wid) }
-      if url.host == "gif-maker" { openWindow(id: "gif-maker") }
+      if url.host == "gif-maker" { store.tab = .gifMaker }
     }
     .overlay(alignment: .top) {
       if let e = store.globalError {
@@ -108,6 +117,7 @@ struct ContentView: View {
 
 struct ProjectRow: View {
   @EnvironmentObject var store: Store
+  @EnvironmentObject var comments: CommentCenter
   @ObservedObject var item: ItemState
 
   var body: some View {
@@ -120,6 +130,8 @@ struct ProjectRow: View {
           .help(summary)
       }
       Spacer()
+      let unread = comments.unread(item)
+      if unread > 0 { CountBadge(count: unread) }
       if let wid = item.project.workshopID {
         let snaps = store.history.snapshots(wid)
         if snaps.count > 1 { Sparkline(snapshots: snaps) }
@@ -186,7 +198,7 @@ struct Banner: View {
 
 struct ProjectDetail: View {
   @EnvironmentObject var store: Store
-  @Environment(\.openWindow) private var openWindow
+  @EnvironmentObject var comments: CommentCenter
   @ObservedObject var item: ItemState
   @AppStorage("showPreview") private var showPreview = true
 
@@ -195,40 +207,101 @@ struct ProjectDetail: View {
 
   var body: some View {
     VStack(spacing: 0) {
-    topBar
-    Divider()
-    ScrollViewReader { scroller in
+      topBar
+      tabBar
+      Divider()
+      switch store.tab {
+      case .engagement: page { engagement }
+      case .details: details.disabled(item.busy != nil)
+      case .media: page { MediaBox(item: item) }.disabled(item.busy != nil)
+      case .gifMaker:
+        // The tab decides the size. Otherwise the editor asks for its widest layout and runs off the edge.
+        GeometryReader { g in GifMakerView(maker: store.gifMaker, item: item).frame(width: g.size.width, height: g.size.height) }
+      }
+    }
+    // Outside .disabled, so the sheet's buttons keep working.
+    .sheet(item: $item.plan) { plan in
+      SyncSheet(item: item, plan: plan).environmentObject(store).id(plan.id)
+    }
+  }
+
+  // MARK: tabs
+
+  var tabBar: some View {
+    HStack(spacing: 4) {
+      ForEach(ModTab.allCases) { t in
+        let on = store.tab == t
+        Button { store.tab = t } label: {
+          HStack(spacing: 6) {
+            Label(t.rawValue, systemImage: t.symbol).fontWeight(on ? .semibold : .regular)
+            badge(t)
+          }
+          .padding(.horizontal, 14).padding(.vertical, 8)
+          .overlay(alignment: .bottom) { if on { Rectangle().fill(Color.accentColor).frame(height: 2) } }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(on ? Color.primary : Color.secondary)
+        .accessibilityAddTraits(on ? .isSelected : [])
+      }
+      Spacer()
+    }
+    .padding(.horizontal, 12)
+    .background(.bar)
+  }
+
+  @ViewBuilder func badge(_ t: ModTab) -> some View {
+    switch t {
+    case .engagement:
+      let n = comments.unread(item)
+      if n > 0 { CountBadge(count: n) }
+    case .details:
+      if item.needsAttention || editing { dot("Something here needs attention", .orange) }
+    case .media:
+      if !item.pendingMedia.isEmpty { dot("Changes not sent to Steam yet", .blue) }
+    case .gifMaker: EmptyView()
+    }
+  }
+
+  func dot(_ help: String, _ color: Color) -> some View {
+    Circle().fill(color).frame(width: 7, height: 7).help(help).accessibilityLabel(help)
+  }
+
+  func page<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
+      VStack(alignment: .leading, spacing: 18) { content() }
+        .padding(20)
+        .frame(maxWidth: 1400, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+
+  @ViewBuilder var engagement: some View {
+    if let wid = project.workshopID {
+      StatsBox(snapshots: store.history.snapshots(wid)).id("\(wid)-\(store.historyVersion)")
+      CommentsBox(item: item, wid: wid)
+    } else {
+      Text("Stats and comments show here once this mod is on the Workshop.").foregroundStyle(.secondary)
+    }
+  }
+
+  var details: some View {
+    ScrollViewReader { scroller in
+      page {
         if !item.syncNotes.isEmpty {
           HStack {
             Banner(color: .orange, symbol: "arrow.left.arrow.right", text: "Not in sync with Steam\n" + item.syncNotes.joined(separator: "\n"))
             Button("Show Sync Buttons") { withAnimation { scroller.scrollTo("sync", anchor: .center) } }
           }
         }
-        if let wid = project.workshopID {
-          StatsBox(snapshots: store.history.snapshots(wid)).id("\(wid)-\(store.historyVersion)")
-        }
         pageEditor
-        if project.workshopID != nil { MediaBox(item: item) }
         checks
         requiredItems
         files
-        changeNotes
         if let wid = project.workshopID {
-          UploadHistoryBox(item: item, records: store.uploads.records(wid)).id("\(wid)-\(store.uploadsVersion)")
+          UploadHistoryBox(records: store.uploads.records(wid)).id("\(wid)-\(store.uploadsVersion)")
         }
       }
-      .padding(20)
-      .frame(maxWidth: 1400, alignment: .leading)
-      .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    .disabled(item.busy != nil)
-    }
-    }
-    // Outside .disabled, so the sheet's buttons keep working.
-    .sheet(item: $item.plan) { plan in
-      SyncSheet(item: item, plan: plan).environmentObject(store).id(plan.id)
     }
   }
 
@@ -261,10 +334,10 @@ struct ProjectDetail: View {
           Text("Workshop ID \(wid) · \(project.page.visibility.label)").font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
         }
         ViewThatFits(in: .horizontal) {
-          HStack { fileButtons; previewButtons }
+          HStack { fileButtons; previewButton }
           VStack(alignment: .leading, spacing: 6) {
             HStack { fileButtons }
-            HStack { previewButtons }
+            previewButton
           }
         }
         .controlSize(.small)
@@ -280,18 +353,13 @@ struct ProjectDetail: View {
       Button("Open on Steam") {
         NSWorkspace.shared.open(URL(string: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(wid)")!)
       }
-      Button("Comments") {
-        NSWorkspace.shared.open(URL(string: "https://steamcommunity.com/sharedfiles/filedetails/comments/\(wid)")!)
-      }
     }
     Button("Reload") { store.reloadLocal(item) }
       .help("Read workshop.txt and Contents again. Unsaved edits are kept.")
   }
 
-  @ViewBuilder var previewButtons: some View {
-    Button("Choose Preview Image…") { pickPreview() }
-    Button("Make Preview GIF…") { store.gifTarget = item.id; openWindow(id: "gif-maker") }
-      .help("Build an animated preview from Project Zomboid's characters, clothes and animations")
+  var previewButton: some View {
+    Button("Choose Preview Image…") { store.pickPreview(item) }
   }
 
   // MARK: page editor
@@ -345,15 +413,6 @@ struct ProjectDetail: View {
       .padding(6)
     } label: {
       Label("Page", systemImage: "doc.text")
-    }
-  }
-
-  func pickPreview() {
-    let panel = NSOpenPanel()
-    panel.allowedContentTypes = [.png, .jpeg, .gif]
-    panel.message = "Best: a square PNG, 256×256 or 512×512, at most 1000 KB. Other PNG, JPG or GIF images under 1 MB use Steam's rules."
-    if panel.runModal() == .OK, let url = panel.url {
-      store.choosePreview(item, from: url, steamRules: !Store.meetsGameRules(url))
     }
   }
 
@@ -437,22 +496,6 @@ struct ProjectDetail: View {
       Label("Files", systemImage: "folder")
     }
   }
-
-  // MARK: change notes
-
-  var changeNotes: some View {
-    GroupBox {
-      VStack(alignment: .leading, spacing: 8) {
-        Text("Sent with the next upload. Players see them on the item's Change Notes tab.").font(.callout)
-        TextEditor(text: $item.changeNote)
-          .frame(minHeight: 60)
-          .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
-      }
-      .padding(6)
-    } label: {
-      Label("Change Notes", systemImage: "text.bubble")
-    }
-  }
 }
 
 struct TagPicker: View {
@@ -521,9 +564,16 @@ struct SettingsView: View {
 
 struct MenuBarContent: View {
   @EnvironmentObject var store: Store
+  @EnvironmentObject var comments: CommentCenter
   @Environment(\.openWindow) var openWindow
 
   var body: some View {
+    let commented = store.items.filter { comments.unread($0) > 0 }
+    ForEach(commented) { item in
+      let n = comments.unread(item)
+      Button("💬 \(item.project.page.title): \(n) new comment\(n == 1 ? "" : "s")") { store.tab = .engagement; show(item.id) }
+    }
+    if !commented.isEmpty { Divider() }
     let attention = store.items.filter { $0.needsAttention }
     if attention.isEmpty {
       Text("All Workshop projects in sync")

@@ -259,9 +259,14 @@ struct UploadSheet: View {
       : "Subscribers get this update. workshop.txt is sent too\(review.differing.isEmpty ? "." : ", using the versions you chose.")")
       .fixedSize(horizontal: false, vertical: true)
     fileList
-    if hasNotes {
-      Text("Change notes:").bold()
-      Text(item.changeNote).lineLimit(4).help(item.changeNote)
+    HStack(alignment: .top) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Change notes:").bold()
+        Text(hasNotes ? item.changeNote : review.isNew ? "None yet. Without any, the note is “First upload”." : "None yet.")
+          .lineLimit(4).help(item.changeNote).foregroundStyle(hasNotes ? .primary : .secondary)
+      }
+      Spacer()
+      Button(hasNotes ? "Edit Change Notes…" : "Add Change Notes…") { step = .writeNotes }
     }
     if !review.isNew || !review.warnings.isEmpty {
       ScrollView {
@@ -321,6 +326,13 @@ struct UploadSheet: View {
     }
   }
 
+  /// The last ten different notes sent for this mod, newest first.
+  var earlierNotes: [String] {
+    var seen: Set<String> = []
+    let all = item.project.workshopID.map { store.uploads.records($0).map(\.note) } ?? []
+    return Array(all.filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(10))
+  }
+
   @ViewBuilder var writeNotes: some View {
     Text("Change notes").font(.title2.bold())
     Text("Tell players what changed. They see this on the item's Change Notes tab.")
@@ -329,12 +341,20 @@ struct UploadSheet: View {
       .frame(height: 140)
       .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
       .onAppear { notesFocused = true }
+    if !earlierNotes.isEmpty {
+      Menu("Reuse an Earlier Note") {
+        ForEach(earlierNotes, id: \.self) { n in
+          Button(n.replacingOccurrences(of: "\n", with: " ").prefix(70) + (n.count > 70 ? "…" : "")) { item.changeNote = n }
+        }
+      }
+      .fixedSize()
+    }
     fileList
     HStack {
       cancel
       Spacer()
       Button("Back") { step = .confirm }
-      Button("Upload") { send() }
+      Button(verb) { send() }
         .buttonStyle(SyncButtonStyle(needed: hasNotes && item.busy == nil))
         .disabled(!hasNotes || item.busy != nil)
     }

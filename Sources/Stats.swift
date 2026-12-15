@@ -20,16 +20,11 @@ struct Snapshot: Codable, Identifiable {
   }()
 }
 
-enum Metric: String, CaseIterable, Identifiable {
-  case subs, life_subs, views, favs
-  var id: String { rawValue }
-  var label: String {
-    switch self {
-    case .subs: return "Subscribers"
-    case .life_subs: return "Lifetime subs"
-    case .views: return "Views"
-    case .favs: return "Favorites"
-    }
+extension Snapshot {
+  /// Lifetime subscribers per 100 page views.
+  var conversion: Double? {
+    guard let views = values["views"], views > 0, let subs = values["life_subs"] else { return nil }
+    return Double(subs) / Double(views) * 100
   }
 }
 
@@ -64,33 +59,36 @@ final class StatsHistory {
 
 let statGreen = Color(red: 0x8d / 255, green: 0xb5 / 255, blue: 0x54 / 255)
 
-/// Number tiles plus a line chart for one item.
+/// Number tiles plus the current subscribers graph for one item.
 struct StatsBox: View {
   var snapshots: [Snapshot]
-  @AppStorage("statsMetric") private var metric: Metric = .subs
-  @State private var hover: Snapshot?
 
   var body: some View {
     GroupBox {
       if let last = snapshots.last {
-        VStack(alignment: .leading, spacing: 12) {
-          HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
+          HStack(alignment: .top, spacing: 10) {
             tile("Subscribers", "subs", last)
             tile("Lifetime subs", "life_subs", last)
             tile("Views", "views", last)
             tile("Favorites", "favs", last)
             tile("Comments", "comments", last)
             VStack(alignment: .leading, spacing: 2) {
+              Text("View to download").font(.caption).foregroundStyle(.secondary)
+              Text(last.conversion.map { $0.formatted(.number.precision(.fractionLength(1))) + "%" } ?? "–").font(.title3.monospacedDigit().bold())
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help("Lifetime subscribers divided by Workshop page views. People can also subscribe without opening the page, such as from a collection, so it can go over 100%.")
+            VStack(alignment: .leading, spacing: 2) {
               Text("Votes").font(.caption).foregroundStyle(.secondary)
-              Text("\(last.values["up"] ?? 0) ▲  \(last.values["down"] ?? 0) ▼").font(.title3.monospacedDigit().bold())
+              HStack(spacing: 12) {
+                vote("hand.thumbsup.fill", last.values["up"] ?? 0, statGreen, "up votes")
+                vote("hand.thumbsdown.fill", last.values["down"] ?? 0, .red, "down votes")
+              }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
           }
-          Picker("", selection: $metric) {
-            ForEach(Metric.allCases) { Text($0.label).tag($0) }
-          }
-          .pickerStyle(.segmented).labelsHidden().fixedSize()
-          chart
+          StatChart(title: "Current subscribers", snapshots: snapshots) { $0.values["subs"] ?? 0 }
           if snapshots.count == 1 {
             Text("Tracking started \(last.date). The graph gains a point every day the app checks Steam.")
               .font(.caption).foregroundStyle(.secondary)
@@ -106,7 +104,13 @@ struct StatsBox: View {
     }
   }
 
-  func value(_ s: Snapshot) -> Int { s.values[metric.rawValue] ?? 0 }
+  func vote(_ symbol: String, _ n: Int, _ color: Color, _ label: String) -> some View {
+    HStack(spacing: 4) {
+      Image(systemName: symbol).foregroundStyle(color)
+      Text(n.formatted()).font(.title3.monospacedDigit().bold())
+    }
+    .help("\(n) \(label)").accessibilityElement(children: .ignore).accessibilityLabel("\(n) \(label)")
+  }
 
   func change(_ key: String, days: Int) -> Int? {
     guard let last = snapshots.last, let lastDay = Calendar.current.date(byAdding: .day, value: -days, to: last.day) else { return nil }
@@ -134,17 +138,33 @@ struct StatsBox: View {
       Text("0 \(span)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
     }
   }
+}
+
+/// One line graph with its own title and a readout under the pointer.
+struct StatChart: View {
+  var title: String
+  var snapshots: [Snapshot]
+  var value: (Snapshot) -> Int
+  @State private var hover: Snapshot?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(title).font(.callout.bold())
+      chart
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
 
   var chart: some View {
     Chart {
       ForEach(snapshots) { s in
-        AreaMark(x: .value("Day", s.day), y: .value(metric.label, value(s)))
+        AreaMark(x: .value("Day", s.day), y: .value(title, value(s)))
           .foregroundStyle(statGreen.opacity(0.14))
-        LineMark(x: .value("Day", s.day), y: .value(metric.label, value(s)))
+        LineMark(x: .value("Day", s.day), y: .value(title, value(s)))
           .foregroundStyle(statGreen).lineStyle(StrokeStyle(lineWidth: 2, lineJoin: .round))
       }
       if let last = snapshots.last {
-        PointMark(x: .value("Day", last.day), y: .value(metric.label, value(last)))
+        PointMark(x: .value("Day", last.day), y: .value(title, value(last)))
           .foregroundStyle(statGreen).symbolSize(50)
           .annotation(position: .top, alignment: .trailing) {
             Text(value(last).formatted()).font(.caption.bold())
@@ -152,7 +172,7 @@ struct StatsBox: View {
       }
       if let h = hover {
         RuleMark(x: .value("Day", h.day)).foregroundStyle(.secondary.opacity(0.5))
-        PointMark(x: .value("Day", h.day), y: .value(metric.label, value(h))).foregroundStyle(statGreen)
+        PointMark(x: .value("Day", h.day), y: .value(title, value(h))).foregroundStyle(statGreen)
           .annotation(position: .top) {
             Text("\(h.day.formatted(.dateTime.month(.abbreviated).day())): \(value(h).formatted())")
               .font(.caption).padding(4).background(.background, in: RoundedRectangle(cornerRadius: 4))
@@ -176,6 +196,39 @@ struct StatsBox: View {
       }
     }
     .frame(height: 170)
+  }
+}
+
+/// Current subscribers of every mod together, above the project list.
+struct TotalSubscribers: View {
+  /// Each mod's snapshots, oldest first.
+  var histories: [[Snapshot]]
+
+  var total: Int { histories.compactMap { $0.last?.values["subs"] }.reduce(0, +) }
+
+  /// The change since the day before, for mods that have one recorded.
+  var today: Int {
+    let start = Snapshot.parser.string(from: Date())
+    return histories.reduce(0) { sum, h in
+      guard let last = h.last, last.date == start, let before = h.last(where: { $0.date < start }) else { return sum }
+      return sum + (last.values["subs"] ?? 0) - (before.values["subs"] ?? 0)
+    }
+  }
+
+  var body: some View {
+    if histories.contains(where: { !$0.isEmpty }) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Text(total.formatted()).font(.title3.bold().monospacedDigit())
+        Text("subscribers").foregroundStyle(.secondary)
+        Spacer(minLength: 4)
+        Text("\(today > 0 ? "+" : "")\(today) today").font(.caption.monospacedDigit())
+          .foregroundStyle(today > 0 ? statGreen : today < 0 ? .red : .secondary)
+      }
+      .lineLimit(1)
+      .padding(.horizontal, 18).padding(.vertical, 8)
+      .help("Current subscribers of all your mods added together. Someone subscribed to several mods counts once for each.")
+      Divider()
+    }
   }
 }
 

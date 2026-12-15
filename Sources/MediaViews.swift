@@ -4,6 +4,7 @@
 
 import AppKit
 import SwiftUI
+import WebKit
 
 struct PendingMedia: Equatable {
   var images: [URL] = []
@@ -58,6 +59,28 @@ func youtubeID(_ text: String) -> String? {
   return candidate.flatMap { valid($0) ? $0 : nil }
 }
 
+/// One thing in the gallery: on Steam now, or waiting to be sent.
+enum MediaEntry: Hashable {
+  case steam(SteamMedia), image(URL), video(String)
+
+  var isVideo: Bool {
+    switch self {
+    case .steam(let m): return m.isVideo
+    case .image: return false
+    case .video: return true
+    }
+  }
+  var youtube: String? {
+    switch self {
+    case .steam(let m): return m.isVideo ? m.value : nil
+    case .image: return nil
+    case .video(let id): return id
+    }
+  }
+}
+
+/// The mod's media, laid out as on its Workshop page: a large player with a
+/// strip of thumbnails, and the main preview on the right.
 struct MediaBox: View {
   @EnvironmentObject var store: Store
   @ObservedObject var item: ItemState
@@ -66,34 +89,53 @@ struct MediaBox: View {
   /// What was on Steam and queued when the confirmation opened.
   @State private var review: (shown: [SteamMedia], pending: PendingMedia)?
   @State private var fitting = false
+  @State private var selected: MediaEntry?
+  @State private var playing = false
 
-  private let columns = [GridItem(.adaptive(minimum: 170, maximum: 220), spacing: 12)]
   var pending: PendingMedia { item.pendingMedia }
+
+  /// Steam shows every video first, then every image, each in its saved order.
+  var entries: [MediaEntry] {
+    let order = pending.order ?? item.steam?.media ?? []
+    return order.filter(\.isVideo).map { .steam($0) } + pending.videos.map { .video($0) }
+      + order.filter { !$0.isVideo }.map { .steam($0) } + pending.images.map { .image($0) }
+  }
+
+  var current: MediaEntry? { selected.flatMap { entries.contains($0) ? $0 : nil } ?? entries.first }
+
+  /// The main preview on Steam, or the local one before publishing.
+  var mainPreview: URL {
+    if let s = item.steam, s.result == 1, let u = URL(string: s.previewURL), !s.previewURL.isEmpty { return u }
+    return item.project.preview
+  }
 
   var body: some View {
     GroupBox {
-      VStack(alignment: .leading, spacing: 10) {
-        if let media = item.steam?.media {
-          if media.isEmpty && pending.isEmpty {
-            Text("No extra images or videos on Steam yet.").foregroundStyle(.secondary)
+      VStack(alignment: .leading, spacing: 14) {
+        gallery
+        if let p = item.previewChange {
+          HStack(spacing: 10) {
+            AnimatedImage(url: item.project.preview).frame(width: 64, height: 64)
+            Text("Your main preview (\(p.path)) isn't on Steam yet. It goes with the next upload.").foregroundStyle(.orange)
           }
-          LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-            ForEach(pending.order ?? media, id: \.self) { m in steamTile(m) }
-            ForEach(pending.images, id: \.self) { url in newImageTile(url) }
-            ForEach(pending.videos, id: \.self) { v in newVideoTile(v) }
-          }
-          controls
-        } else {
-          Text("Not checked on Steam yet.").foregroundStyle(.secondary)
         }
-        Text("These show under the main preview on the Workshop page. They're kept on Steam only and are sent on their own, not with uploads.")
-          .font(.caption).foregroundStyle(.secondary)
+        if item.project.workshopID == nil {
+          Text("You can add more images and videos after the mod's first upload.").foregroundStyle(.secondary)
+        } else if item.steam?.media == nil {
+          Text("Not checked on Steam yet.").foregroundStyle(.secondary)
+        } else {
+          Divider()
+          controls
+          Text("This is how the Workshop page shows them: videos first, then images. They're kept on Steam only and are sent on their own, not with uploads.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(6)
     } label: {
       Label("Images and Videos", systemImage: "photo.on.rectangle")
     }
+    .onChange(of: current) { playing = false }
     .sheet(isPresented: $fitting) { FitMediaSheet(item: item) { fitting = false } }
     .alert("Change images and videos on Steam?", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } })) {
       Button("Send to Steam") {
@@ -107,69 +149,130 @@ struct MediaBox: View {
     }
   }
 
-  // MARK: tiles
+  // MARK: gallery (sizes and colours from Steam's Workshop page)
 
-  func steamTile(_ m: SteamMedia) -> some View {
-    let removing = pending.remove.contains(m)
-    return tile(caption: m.isVideo ? "YouTube" : (m.fileName.isEmpty ? "Image \(m.index + 1)" : m.fileName),
-                badge: removing ? ("Will be removed", .red) : nil, video: m.isVideo) {
-      AsyncImage(url: m.thumbnail) { phase in
-        if let image = phase.image { image.resizable().scaledToFill() } else { Color.secondary.opacity(0.15) }
-      }
-    } action: {
-      Button { move(m, by: -1) } label: { Image(systemName: "chevron.left") }.help("Move earlier")
-      Button { move(m, by: 1) } label: { Image(systemName: "chevron.right") }.help("Move later")
-      Button(removing ? "Keep" : "Remove") {
-        if removing { item.pendingMedia.remove.remove(m) } else { item.pendingMedia.remove.insert(m) }
-      }
-    }
-    .opacity(removing ? 0.5 : 1)
-    .contextMenu {
-      if let link = m.link { Button(m.isVideo ? "Open on YouTube" : "Open Image") { NSWorkspace.shared.open(link) } }
-    }
-  }
-
-  func newImageTile(_ url: URL) -> some View {
-    let tooBig = MediaFit.problem(url) != nil
-    return tile(caption: url.lastPathComponent, badge: tooBig ? ("Too big for Steam", .red) : ("New", .blue), video: false) {
-      if let image = NSImage(contentsOf: url) { Image(nsImage: image).resizable().scaledToFill() }
-      else { Color.secondary.opacity(0.15) }
-    } action: {
-      Button("Don't Add") { item.pendingMedia.images.removeAll { $0 == url } }
-    }
-  }
-
-  func newVideoTile(_ id: String) -> some View {
-    tile(caption: "YouTube \(id)", badge: ("New", .blue), video: true) {
-      AsyncImage(url: URL(string: "https://img.youtube.com/vi/\(id)/mqdefault.jpg")) { phase in
-        if let image = phase.image { image.resizable().scaledToFill() } else { Color.secondary.opacity(0.15) }
-      }
-    } action: {
-      Button("Don't Add") { item.pendingMedia.videos.removeAll { $0 == id } }
-    }
-  }
-
-  func tile<Picture: View, Action: View>(caption: String, badge: (String, Color)?, video: Bool,
-                                         @ViewBuilder picture: () -> Picture, @ViewBuilder action: () -> Action) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      picture()
-        .frame(height: 100).frame(maxWidth: .infinity)
-        .clipped()
-        .overlay { if video { Image(systemName: "play.circle.fill").font(.largeTitle).foregroundStyle(.white).shadow(radius: 3) } }
-        .overlay(alignment: .topLeading) {
-          if let badge {
-            Text(badge.0).font(.caption2.bold()).padding(.horizontal, 5).padding(.vertical, 2)
-              .background(badge.1, in: RoundedRectangle(cornerRadius: 3)).foregroundStyle(.white).padding(4)
-          }
+  var gallery: some View {
+    HStack(alignment: .top, spacing: 16) {
+      VStack(alignment: .leading, spacing: 0) {
+        Group {
+          if let c = current { player(c) } else { AnimatedImage(url: mainPreview) }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 4))
-        .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
-      HStack {
-        Text(caption).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-        Spacer(minLength: 4)
-        action().controlSize(.small)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black)
+        .aspectRatio(636 / 358, contentMode: .fit)
+        if !entries.isEmpty {
+          ScrollView(.horizontal) {
+            HStack(spacing: 3) { ForEach(entries, id: \.self) { thumb($0) } }.padding(7)
+          }
+          .background(.black.opacity(0.5))
+          if let c = current { actions(c) }
+        }
+      }
+      .frame(minWidth: 380, maxWidth: 636)
+      // Without extra images Steam shows the main preview in the player instead.
+      if !entries.isEmpty {
+        VStack(spacing: 6) {
+          AnimatedImage(url: mainPreview).frame(width: 268, height: 268)
+          Text("Main preview").font(.caption).foregroundStyle(.white.opacity(0.7))
+        }
       }
     }
+    .padding(.horizontal, 15).padding(.vertical, 10)
+    .background(LinearGradient(colors: [Self.steamBlue.opacity(0.4), Self.steamBlue.opacity(0.2)], startPoint: .top, endPoint: .bottom))
+    .background(Color(red: 0x1b / 255, green: 0x28 / 255, blue: 0x38 / 255))
+    .clipShape(RoundedRectangle(cornerRadius: 3))
+    .environment(\.colorScheme, .dark)
+  }
+
+  static let steamBlue = Color(red: 64 / 255, green: 128 / 255, blue: 183 / 255)
+
+  @ViewBuilder func player(_ e: MediaEntry) -> some View {
+    if let id = e.youtube {
+      if playing {
+        YouTubePlayer(id: id)
+      } else {
+        Button { playing = true } label: {
+          AnimatedImage(url: URL(string: "https://img.youtube.com/vi/\(id)/hqdefault.jpg"))
+            .overlay { Image(systemName: "play.circle.fill").font(.system(size: 60)).foregroundStyle(.white).shadow(radius: 4) }
+        }
+        .buttonStyle(.plain).help("Play").accessibilityLabel("Play video")
+      }
+    } else {
+      switch e {
+      case .steam(let m): AnimatedImage(url: URL(string: m.value + "?imw=1274&imh=716&ima=fit"))
+      case .image(let url): AnimatedImage(url: url)
+      case .video: EmptyView()
+      }
+    }
+  }
+
+  func badge(_ e: MediaEntry) -> (String, Color)? {
+    switch e {
+    case .steam(let m): return pending.remove.contains(m) ? ("Will be removed", .red) : nil
+    case .image(let url): return MediaFit.problem(url) != nil ? ("Too big for Steam", .red) : ("New", .blue)
+    case .video: return ("New", .blue)
+    }
+  }
+
+  func thumb(_ e: MediaEntry) -> some View {
+    let removing = { if case .steam(let m) = e { return pending.remove.contains(m) }; return false }()
+    return Button { selected = e } label: {
+      Group {
+        if let id = e.youtube {
+          AnimatedImage(url: URL(string: "https://img.youtube.com/vi/\(id)/default.jpg"))
+            .overlay { Image(systemName: "play.circle.fill").font(.title).foregroundStyle(.white).shadow(radius: 3) }
+        } else if case .steam(let m) = e {
+          AnimatedImage(url: URL(string: m.value + "?imw=232&imh=130&ima=fit"))
+        } else if case .image(let url) = e {
+          AnimatedImage(url: url)
+        }
+      }
+      .frame(width: 116, height: 65)
+      .background(.black)
+      .opacity(removing ? 0.4 : 1)
+      .overlay(alignment: .topLeading) {
+        if let b = badge(e) {
+          Text(b.0).font(.caption2.bold()).padding(.horizontal, 4).padding(.vertical, 1)
+            .background(b.1, in: RoundedRectangle(cornerRadius: 3)).foregroundStyle(.white).padding(3)
+        }
+      }
+      .overlay { if e == current { Rectangle().stroke(Color(red: 0.4, green: 0.75, blue: 0.96), lineWidth: 3) } }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(caption(e))
+  }
+
+  func caption(_ e: MediaEntry) -> String {
+    switch e {
+    case .steam(let m): return m.isVideo ? "YouTube \(m.value)" : (m.fileName.isEmpty ? "Image \(m.index + 1)" : m.fileName)
+    case .image(let url): return url.lastPathComponent
+    case .video(let id): return "YouTube \(id)"
+    }
+  }
+
+  /// What can be done with the one in the player.
+  func actions(_ e: MediaEntry) -> some View {
+    HStack {
+      Text(caption(e)).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.white.opacity(0.7))
+      Spacer(minLength: 4)
+      switch e {
+      case .steam(let m):
+        let removing = pending.remove.contains(m)
+        Button { move(m, by: -1) } label: { Image(systemName: "chevron.left") }
+          .help("Move earlier").accessibilityLabel("Move earlier").disabled(neighbour(m, -1) == nil)
+        Button { move(m, by: 1) } label: { Image(systemName: "chevron.right") }
+          .help("Move later").accessibilityLabel("Move later").disabled(neighbour(m, 1) == nil)
+        if let link = m.link { Button(m.isVideo ? "Open on YouTube" : "Open Image") { NSWorkspace.shared.open(link) } }
+        Button(removing ? "Keep" : "Remove") {
+          if removing { item.pendingMedia.remove.remove(m) } else { item.pendingMedia.remove.insert(m) }
+        }
+      case .image(let url): Button("Don't Add") { item.pendingMedia.images.removeAll { $0 == url } }
+      case .video(let id): Button("Don't Add") { item.pendingMedia.videos.removeAll { $0 == id } }
+      }
+    }
+    .controlSize(.small)
+    .padding(8)
   }
 
   // MARK: controls
@@ -194,13 +297,20 @@ struct MediaBox: View {
     }
   }
 
-  /// Moves an entry on Steam one place in the queued order.
+  /// The next video (or image) in that direction. The two kinds never mix on the page.
+  func neighbour(_ m: SteamMedia, _ step: Int) -> SteamMedia? {
+    let same = (pending.order ?? item.steam?.media ?? []).filter { $0.isVideo == m.isVideo }
+    guard let i = same.firstIndex(of: m), same.indices.contains(i + step) else { return nil }
+    return same[i + step]
+  }
+
   func move(_ m: SteamMedia, by step: Int) {
-    guard let media = item.steam?.media else { return }
+    guard let media = item.steam?.media, let other = neighbour(m, step) else { return }
     var order = pending.order ?? media
-    guard let i = order.firstIndex(of: m), order.indices.contains(i + step) else { return }
-    order.swapAt(i, i + step)
+    guard let i = order.firstIndex(of: m), let j = order.firstIndex(of: other) else { return }
+    order.swapAt(i, j)
     item.pendingMedia.order = order == media ? nil : order
+    selected = .steam(m)
   }
 
   func addVideo() {
@@ -213,6 +323,7 @@ struct MediaBox: View {
       return
     }
     item.pendingMedia.videos.append(id)
+    selected = .video(id)
     videoText = ""
     videoError = nil
   }
@@ -225,6 +336,83 @@ struct MediaBox: View {
     guard panel.runModal() == .OK else { return }
     for url in panel.urls where !pending.images.contains(url) && NSImageRep(contentsOf: url) != nil {
       item.pendingMedia.images.append(url)
+      selected = .image(url)
+    }
+  }
+}
+
+/// A picture from the web or a file that fits its frame and plays if it's a GIF.
+struct AnimatedImage: NSViewRepresentable {
+  var url: URL?
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+  func makeNSView(context: Context) -> NSImageView {
+    let v = NSImageView()
+    v.imageScaling = .scaleProportionallyUpOrDown
+    v.animates = true
+    // The SwiftUI frame decides the size, not the picture.
+    for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
+      v.setContentHuggingPriority(.init(1), for: axis)
+      v.setContentCompressionResistancePriority(.init(1), for: axis)
+    }
+    return v
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSImageView, context: Context) -> CGSize? {
+    proposal.replacingUnspecifiedDimensions(by: CGSize(width: 100, height: 100))
+  }
+
+  func updateNSView(_ v: NSImageView, context: Context) {
+    // A local file can change under the same name.
+    let stamp = url.flatMap { $0.isFileURL ? (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date : nil }
+    let key = "\(url?.absoluteString ?? "") \(stamp?.timeIntervalSince1970 ?? 0)"
+    let c = context.coordinator
+    guard c.key != key else { return }
+    c.key = key
+    c.task?.cancel()
+    v.image = nil
+    guard let url else { return }
+    if url.isFileURL { v.image = NSImage(contentsOf: url); return }
+    c.task = Task { @MainActor [weak v] in
+      guard let (d, _) = try? await URLSession.shared.data(from: url), !Task.isCancelled, c.key == key else { return }
+      v?.image = NSImage(data: d)
+    }
+  }
+
+  static func dismantleNSView(_ v: NSImageView, coordinator: Coordinator) { coordinator.task?.cancel() }
+
+  final class Coordinator {
+    var key: String?
+    var task: Task<Void, Never>?
+  }
+}
+
+struct YouTubePlayer: NSViewRepresentable {
+  var id: String
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+  func makeNSView(context: Context) -> WKWebView {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    config.mediaTypesRequiringUserActionForPlayback = []
+    let web = WKWebView(frame: .zero, configuration: config)
+    web.uiDelegate = context.coordinator
+    if let id = youtubeID(id) {
+      // YouTube only plays inside a page that has an address, as on Steam.
+      web.loadHTMLString("""
+        <!doctype html><style>html,body{margin:0;height:100%;background:#000}iframe{border:0;width:100%;height:100%}</style>
+        <iframe src="https://www.youtube-nocookie.com/embed/\(id)?autoplay=1" allow="autoplay; encrypted-media" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+        """, baseURL: URL(string: "https://steamcommunity.com/"))
+    }
+    return web
+  }
+  func updateNSView(_ web: WKWebView, context: Context) {}
+
+  /// Links that want a new window open in the browser.
+  final class Coordinator: NSObject, WKUIDelegate {
+    func webView(_ web: WKWebView, createWebViewWith c: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+      if let u = action.request.url, ["http", "https"].contains(u.scheme ?? "") { NSWorkspace.shared.open(u) }
+      return nil
     }
   }
 }

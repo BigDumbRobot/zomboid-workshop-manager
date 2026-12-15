@@ -23,11 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
     let info = response.notification.request.content.userInfo
     let wid = info["workshopID"] as? String
-    let link = (info["openURL"] as? String).flatMap(URL.init(string:))
+    let tab = (info["tab"] as? String).flatMap(ModTab.init)
     await MainActor.run {
       if let wid { self.store?.select(workshopID: wid) }
-      // Comment notifications open the comments on Steam as well as the app.
-      if let link { NSWorkspace.shared.open(link) }
+      // Comment notifications open the mod's Engagement tab.
+      if let tab { self.store?.tab = tab }
       NSApp.activate(ignoringOtherApps: true)
     }
   }
@@ -41,16 +41,18 @@ struct ZomboidWorkshopManagerApp: App {
     Window("Zomboid Workshop Manager", id: "main") {
       ContentView()
         .environmentObject(store)
-        .frame(minWidth: 1000, minHeight: 620)
+        .environmentObject(store.comments)
+        .frame(minWidth: 1180, minHeight: 700)
         .onAppear { delegate.store = store }
     }
     .handlesExternalEvents(matching: ["*"])
-    Window("GIF Maker", id: "gif-maker") {
-      GifMakerView().environmentObject(store)
+    Window("GIF Timeline", id: "gif-timeline") {
+      TimelineWindow(maker: store.gifMaker)
     }
+    .defaultSize(width: 1000, height: 320)
     Settings { SettingsView().environmentObject(store) }
     MenuBarExtra {
-      MenuBarContent().environmentObject(store)
+      MenuBarContent().environmentObject(store).environmentObject(store.comments)
     } label: {
       Image(systemName: store.items.contains { $0.needsAttention } ? "shippingbox.and.arrow.backward.fill" : "shippingbox")
     }

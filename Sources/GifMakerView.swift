@@ -1,4 +1,4 @@
-// The GIF Maker window: build a scene from the game's characters, clothes, animations and items
+// The GIF Maker tab: build a scene from the game's characters, clothes, animations and items
 // (plus your own pictures and models), preview it live and export a looping GIF.
 
 import AppKit
@@ -13,7 +13,10 @@ final class GifMaker: ObservableObject {
   @Published var loadError: String?
   @Published var actors: [Actor] = []
   @Published var props: [Prop] = []
-  @Published var texts: [TextOverlay] = [] { didSet { stage.texts = texts } }
+  @Published var texts: [TextOverlay] = []
+  /// When each character, prop or text shows. One that isn't here shows the whole time.
+  @Published var spans: [UUID: Span] = [:]
+  @Published var timelinePoppedOut = false
   /// Layer order of every character and prop, front first. The background is always behind.
   @Published var order: [UUID] = []
   @Published var settings = StageSettings()
@@ -34,7 +37,17 @@ final class GifMaker: ObservableObject {
   init() {
     Publishers.CombineLatest4($actors, $props, $order, $settings)
       .receive(on: RunLoop.main)
-      .sink { [weak self] a, p, o, s in self?.stage.apply(actors: a, props: p, order: o, settings: s) }
+      .sink { [weak self] a, p, o, s in
+        guard let self else { return }
+        self.stage.apply(actors: a, props: p, order: o, settings: s)
+        let loop = min(Self.longest, self.stage.loopLength(actors: a))
+        if loop != self.loopSeconds { self.loopSeconds = loop }
+      }
+      .store(in: &bag)
+    Publishers.CombineLatest4($spans, $texts, $loopSeconds, Publishers.CombineLatest($autoLength, $seconds))
+      .sink { [weak self] spans, texts, loop, length in
+        self?.stage.setTimeline(length: length.0 ? loop : length.1, spans: spans, texts: texts)
+      }
       .store(in: &bag)
     $playing.sink { [weak self] on in self?.stage.setPlaying(on) }.store(in: &bag)
   }
@@ -56,7 +69,8 @@ final class GifMaker: ObservableObject {
     }
   }
 
-  var loopSeconds: Double { stage.loopLength(actors: actors) }
+  /// The longest animation, found each time the scene changes.
+  @Published private(set) var loopSeconds = 2.0
   var exportSeconds: Double { autoLength ? loopSeconds : seconds }
 
   // MARK: actors
@@ -75,7 +89,7 @@ final class GifMaker: ObservableObject {
 
   /// Back to a fresh scene with one zombie.
   func reset() {
-    actors = []; props = []; order = []; texts = []
+    actors = []; props = []; order = []; texts = []; spans = [:]
     settings = StageSettings()
     size = 512; frameSize = 1024; fps = 15; autoLength = true; seconds = 2; limitSize = true
     status = nil
@@ -159,10 +173,16 @@ final class GifMaker: ObservableObject {
   func duplicate(_ id: UUID) {
     if var a = actors.first(where: { $0.id == id }) {
       a.id = UUID(); a.x += 0.5; a.z += 0.3; a.offset += 0.17
+      spans[a.id] = spans[id]
       actors.append(a); order.insert(a.id, at: order.firstIndex(of: id) ?? 0); selection = a.id
     } else if var p = props.first(where: { $0.id == id }) {
       p.id = UUID(); p.x += 0.4
+      spans[p.id] = spans[id]
       props.append(p); order.insert(p.id, at: order.firstIndex(of: id) ?? 0); selection = p.id
+    } else if var t = texts.first(where: { $0.id == id }) {
+      t.id = UUID(); t.y = min(1, t.y + 0.12)
+      spans[t.id] = spans[id]
+      texts.append(t); selection = t.id
     }
   }
 
@@ -170,6 +190,8 @@ final class GifMaker: ObservableObject {
     actors.removeAll { $0.id == id }
     props.removeAll { $0.id == id }
     order.removeAll { $0 == id }
+    texts.removeAll { $0.id == id }
+    spans[id] = nil
     if selection == id { selection = order.first }
   }
 
@@ -275,27 +297,40 @@ final class GifMaker: ObservableObject {
   }
 }
 
-// MARK: window
+// MARK: tab
 
 struct GifMakerView: View {
-  @EnvironmentObject var store: Store
-  @StateObject private var maker = GifMaker()
+  @ObservedObject var maker: GifMaker
+  @ObservedObject var item: ItemState
 
   var body: some View {
     Group {
       if let a = maker.assets {
-        HSplitView {
-          SceneSidebar(maker: maker, assets: a).frame(minWidth: 250, idealWidth: 270, maxWidth: 340)
-          VStack(spacing: 0) {
-            StageView(maker: maker)
-              .overlay(TextOverlayPreview(texts: maker.texts))
-              .aspectRatio(1, contentMode: .fit)
-              .frame(maxWidth: .infinity, maxHeight: .infinity)
-              .background(Color.black.opacity(0.85))
-            ExportBar(maker: maker)
+        VStack(spacing: 0) {
+          GeometryReader { g in
+            // A split view won't make its panes narrower than it likes, so a narrow window gets fixed ones.
+            if g.size.width >= 1150 {
+              HSplitView {
+                SceneSidebar(maker: maker, assets: a).frame(minWidth: 230, idealWidth: 260, maxWidth: 340)
+                stage.frame(minWidth: 320)
+                Inspector(maker: maker, assets: a).frame(minWidth: 290, idealWidth: 320, maxWidth: 420)
+              }
+            } else {
+              HStack(spacing: 0) {
+                SceneSidebar(maker: maker, assets: a).frame(width: max(220, g.size.width * 0.26))
+                Divider()
+                stage
+                Divider()
+                Inspector(maker: maker, assets: a).frame(width: max(270, g.size.width * 0.3))
+              }
+            }
           }
-          .frame(minWidth: 420)
-          Inspector(maker: maker, assets: a).frame(minWidth: 300, idealWidth: 330, maxWidth: 420)
+          Divider()
+          if !maker.timelinePoppedOut {
+            TimelinePanel(maker: maker)
+            Divider()
+          }
+          ExportBar(maker: maker, item: item)
         }
       } else if let e = maker.loadError {
         Text(e).foregroundStyle(.secondary).padding()
@@ -303,8 +338,16 @@ struct GifMakerView: View {
         ProgressView("Reading characters, clothes and animations from Project Zomboid…").padding()
       }
     }
-    .frame(minWidth: 1100, minHeight: 680)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
     .onAppear { maker.load() }
+  }
+
+  var stage: some View {
+    StageView(maker: maker)
+      .overlay(TextOverlayPreview(maker: maker))
+      .aspectRatio(1, contentMode: .fit)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .background(Color.black.opacity(0.85))
   }
 }
 
@@ -317,6 +360,20 @@ final class StageSCNView: SCNView {
   var position: ((UUID) -> (Double, Double)?)?
   private var dragging: UUID?
   private var grab = (0.0, 0.0)
+  private var occlusion: NSObjectProtocol?
+
+  /// Draw only while the window can be seen; the app keeps running after it closes.
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    occlusion.map(NotificationCenter.default.removeObserver)
+    occlusion = window.map { w in
+      NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
+        let visible = w.occlusionState.contains(.visible)
+        self?.rendersContinuously = visible
+        self?.isPlaying = visible
+      }
+    }
+  }
 
   private func id(at p: CGPoint) -> UUID? {
     for hit in hitTest(p, options: [.searchMode: SCNHitTestSearchMode.all.rawValue, .ignoreHiddenNodes: true]) {
@@ -381,31 +438,34 @@ struct StageView: NSViewRepresentable {
 
 struct ExportBar: View {
   @ObservedObject var maker: GifMaker
+  @ObservedObject var item: ItemState
   @EnvironmentObject var store: Store
-
-  var target: ItemState? { store.gifTarget.flatMap { id in store.items.first { $0.id == id } } }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Button { maker.playing.toggle() } label: { Image(systemName: maker.playing ? "pause.fill" : "play.fill") }
-          .help(maker.playing ? "Pause the preview" : "Play the preview")
         Picker("Size", selection: $maker.size) { ForEach([192, 256, 384, 512, 768, 1024], id: \.self) { Text("\($0) px").tag($0) } }
           .fixedSize()
           .help("GIF size. Large GIFs often go over Steam's 1 MB limit; with Keep under 1 MB on, the frame rate and then the size are lowered to fit.")
         Picker("Frame rate", selection: $maker.fps) { ForEach([8, 10, 12, 15, 20, 24, 30], id: \.self) { Text("\($0) fps").tag($0) } }
           .fixedSize()
-        Toggle("One loop", isOn: $maker.autoLength)
-          .help("Make the GIF exactly as long as the longest animation, so it loops without a jump")
-        if !maker.autoLength {
-          Slider(value: $maker.seconds, in: 0.5...8, step: 0.1).frame(width: 100)
-          Text(String(format: "%.1f s", maker.seconds)).monospacedDigit()
-        }
         Spacer()
       }
-      HStack {
-        Toggle("Keep under 1 MB (Steam's limit)", isOn: $maker.limitSize)
-        Spacer()
+      ViewThatFits(in: .horizontal) {
+        HStack { limitToggle; Spacer(); saveButtons; useButtons }
+        VStack(alignment: .leading, spacing: 8) {
+          HStack { limitToggle; Spacer(); saveButtons }
+          HStack { Spacer(); useButtons }
+        }
+      }
+      if let s = maker.status { Text(s).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+    }
+    .padding(10)
+  }
+
+  var limitToggle: some View { Toggle("Keep under 1 MB (Steam's limit)", isOn: $maker.limitSize).fixedSize() }
+
+  @ViewBuilder var saveButtons: some View {
         if maker.busy { ProgressView().controlSize(.small) }
         Picker("Frame", selection: $maker.frameSize) { ForEach([512, 768, 1024, 2048], id: \.self) { Text("\($0) px").tag($0) } }
           .fixedSize()
@@ -413,20 +473,17 @@ struct ExportBar: View {
         Button("Save Frame…") { maker.saveStill() }.disabled(maker.busy)
           .help("Save the frame now showing as a PNG. Pause first to pick it.")
         Button("Save GIF…") { maker.saveGIF() }.disabled(maker.busy)
-        if let t = target {
-          Button("Use Frame as Preview and Poster") { maker.setStill(store: store, item: t) }
-            .disabled(maker.busy)
+  }
+
+  var useButtons: some View {
+        Group {
+          Button("Use Frame as Preview and Poster") { maker.setStill(store: store, item: item) }
             .help("Pause on the frame you want. Saves it as preview.png (512×512) and as poster.png (256×256) in each mod folder, with poster=poster.png in mod.info.")
-          Button("Use as Preview for \(t.project.page.title.isEmpty ? t.project.id : t.project.page.title)") {
-            maker.setPreview(store: store, item: t)
-          }
-          .buttonStyle(.borderedProminent)
-          .disabled(maker.busy)
+          Button("Use GIF as Preview") { maker.setPreview(store: store, item: item) }
+            .buttonStyle(.borderedProminent)
+            .help("Make this GIF the preview for \(item.project.page.title.isEmpty ? item.project.id : item.project.page.title)")
         }
-      }
-      if let s = maker.status { Text(s).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-    }
-    .padding(10)
+        .disabled(maker.busy || item.busy != nil)
   }
 }
 
@@ -507,10 +564,20 @@ struct SceneSidebar: View {
 
 /// The text overlays as they will look, over the live stage.
 struct TextOverlayPreview: View {
-  var texts: [TextOverlay]
+  @ObservedObject var maker: GifMaker
   var body: some View {
     GeometryReader { g in
-      ForEach(texts.filter { !$0.text.isEmpty }) { t in
+      // Only text that comes in or goes out needs to be checked again and again.
+      TimelineView(.animation(minimumInterval: 1 / 30, paused: !maker.texts.contains { maker.spans[$0.id] != nil })) { _ in
+        ZStack { words(g, maker.texts.filter { !$0.text.isEmpty && maker.span($0.id).shows(at: maker.stage.now, in: maker.exportSeconds) }) }
+          .frame(width: g.size.width, height: g.size.height)
+      }
+    }
+    .allowsHitTesting(false)
+  }
+
+  func words(_ g: GeometryProxy, _ texts: [TextOverlay]) -> some View {
+      ForEach(texts) { t in
         Text(t.text)
           .font(.system(size: max(4, g.size.height * t.size) / 1.2, weight: t.bold ? .heavy : .regular))
           .foregroundStyle(Color(nsColor: t.color.ns))
@@ -519,8 +586,6 @@ struct TextOverlayPreview: View {
           .fixedSize()
           .position(x: g.size.width * t.x, y: g.size.height * t.y)
       }
-    }
-    .allowsHitTesting(false)
   }
 }
 
@@ -537,7 +602,7 @@ struct TextOverlaySection: View {
           ColorPicker("Colour", selection: Binding(get: { Color(nsColor: t.color.ns) }, set: { t.color = RGB(NSColor($0)) }), supportsOpacity: false)
           Toggle("Bold", isOn: $t.bold)
           Toggle("Outline", isOn: $t.outline)
-          Button(role: .destructive) { maker.texts.removeAll { $0.id == t.id } } label: { Image(systemName: "trash") }
+          Button(role: .destructive) { maker.remove(t.id) } label: { Image(systemName: "trash") }
         }
       }
       Button { maker.texts.append(TextOverlay()) } label: { Label("Add Text", systemImage: "textformat") }
@@ -634,6 +699,8 @@ struct Inspector: View {
       ActorInspector(maker: maker, assets: assets, actor: $maker.actors[i])
     } else if let id = maker.selection, let i = maker.props.firstIndex(where: { $0.id == id }) {
       PropInspector(maker: maker, prop: $maker.props[i])
+    } else if let id = maker.selection, maker.texts.contains(where: { $0.id == id }) {
+      Text("Change this text in the Text section on the left.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       Text("Select a character or prop.\nDrag things in the preview to move them; scroll to zoom.")
         .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)

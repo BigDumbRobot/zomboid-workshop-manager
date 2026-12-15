@@ -37,7 +37,6 @@ final class UploadLog {
 }
 
 struct UploadHistoryBox: View {
-  @ObservedObject var item: ItemState
   var records: [UploadRecord]
   @State private var showAll = false
 
@@ -53,10 +52,6 @@ struct UploadHistoryBox: View {
             HStack {
               Text(r.date.formatted(date: .abbreviated, time: .shortened)).font(.callout.bold())
               Spacer()
-              if !r.note.isEmpty {
-                Button("Reuse Note") { item.changeNote = r.note }.controlSize(.small)
-                  .help("Copy this change note into Change Notes for the next upload")
-              }
             }
             Text(r.note.isEmpty ? "No change note" : r.note).font(.callout).foregroundStyle(r.note.isEmpty ? .secondary : .primary)
               .textSelection(.enabled)

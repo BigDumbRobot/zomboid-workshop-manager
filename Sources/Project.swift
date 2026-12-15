@@ -328,7 +328,7 @@ final class Project: Identifiable {
     }
 
     if !fm.fileExists(atPath: preview.path) {
-      r.fail("\(options.preview) is missing next to workshop.txt.", fix: "Click Choose Preview Image… or Make Preview GIF… in the top bar.")
+      r.fail("\(options.preview) is missing next to workshop.txt.", fix: "Click Choose Preview Image… in the top bar, or make one in the GIF Maker tab.")
     } else if options.steamPreviewRules {
       // Steam: PNG, JPG or GIF under 1 MB, any size.
       let size = (try? fm.attributesOfItem(atPath: preview.path)[.size] as? Int) ?? 0
@@ -349,7 +349,7 @@ final class Project: Identifiable {
       }
     }
 
-    if page.title.trimmingCharacters(in: .whitespaces).isEmpty { r.fail("The title is empty.", fix: "Type a title in the Page section, then click Save to workshop.txt.") }
+    if page.title.trimmingCharacters(in: .whitespaces).isEmpty { r.fail("The title is empty.", fix: "Type a title in the Details tab, then click Save to workshop.txt.") }
     if page.title == "Mod Template" { r.warnings.append("The game always uploads an item titled \"Mod Template\" as private.") }
     let allowed = Set(allowedTags.map { $0.lowercased() })
     if !allowed.isEmpty {
